@@ -1822,6 +1822,37 @@ function writeHookState(s) {
 // content block) and the usage on those lines is cumulative while streaming: the first line of a message can
 // say output_tokens=6 and the last 501. So a message is counted ONCE, at its MAXIMUM usage. (Summing every
 // line overstates; keeping the first line understates — both were tried on real transcripts.)
+// The proof block a playbook asks for at the end of a report: one "PASS — …" / "FAIL — …" line per check and an
+// UNVERIFIED list.
+const hasProofBlock = (s) => /UNVERIFIED/.test(s || "") && /\b(PASS|FAIL)\b\s*[—–-]/.test(s || "");
+
+// A subagent can deliver its report through a hand-back tool (a tool_use named like "SubagentHandback" whose input
+// carries the text) instead of a closing text message. Then the caller gets the tool's text, and the last text
+// message is whatever short line came after it ("Done."). Found in a live run: every guarded run reported this way,
+// so a check of the last text alone saw no proof block in reports that had one, and the stop hook sent valid reports
+// back. Returns the text of the LAST hand-back in a transcript, or null when there is none.
+const HANDBACK_TOOL = /handback/i;
+function handbackText(input) {
+  for (const k of ["message", "report", "result", "text", "content"]) if (typeof (input || {})[k] === "string") return input[k];
+  return null;
+}
+function lastHandback(file) {
+  if (!file || !fs.existsSync(file)) return null;
+  let last = null;
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    if (!line.includes('"tool_use"') || !/handback/i.test(line)) continue;
+    let o;
+    try {
+      o = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const content = o.message && Array.isArray(o.message.content) ? o.message.content : [];
+    for (const c of content) if (c.type === "tool_use" && HANDBACK_TOOL.test(c.name || "")) last = handbackText(c.input) ?? last;
+  }
+  return last;
+}
+
 function summarizeTranscript(file) {
   const r = { turns: 0, out: 0, input: 0, cacheRead: 0, cacheCreate: 0, models: {}, first: null, last: null };
   if (!file || !fs.existsSync(file)) return r;
@@ -1987,7 +2018,9 @@ async function runHook(event) {
   if (event === "SubagentStop") {
     const sum = summarizeTranscript(payload.agent_transcript_path);
     const ms = sum.first && sum.last ? Date.parse(sum.last) - Date.parse(sum.first) : null;
-    logEvent("subagent_stop", { agent: type || "(unknown)", agentId: payload.agent_id, turns: sum.turns, outTokens: sum.out, inTokens: sum.input, cacheRead: sum.cacheRead, cacheCreate: sum.cacheCreate, models: sum.models, ms });
+    // A stop with no agent type and no turns in its transcript carries nothing: in a live run 259 of these (no matching
+    // start) were logged, each read as a run of zero cost, which inflated run counts and shrank per-run averages.
+    if (type || sum.turns) logEvent("subagent_stop", { agent: type || "(unknown)", agentId: payload.agent_id, turns: sum.turns, outTokens: sum.out, inTokens: sum.input, cacheRead: sum.cacheRead, cacheCreate: sum.cacheCreate, models: sum.models, ms });
     {
       const st0 = readHookState();
       const lk = payload.agent_id || type;
@@ -2002,8 +2035,8 @@ async function runHook(event) {
     const pbPath = path.join(TEAM_DIR, "tentacles", agent.name, "PLAYBOOK.md");
     const reportPolicy = policyOf(roster, "reportPolicy", "enforce");
     if (reportPolicy !== "off" && fs.existsSync(pbPath) && /^## Definition of done/m.test(fs.readFileSync(pbPath, "utf8")) && process.env.AGENT_TEAM_NO_PLAYBOOK !== "1") {
-      const msg = String(payload.last_assistant_message || "");
-      const ok = /UNVERIFIED/.test(msg) && /\b(PASS|FAIL)\b\s*[—–-]/.test(msg);
+      // the report is the last hand-back if the agent used one, else the last text; either carrying the block will do
+      const ok = hasProofBlock(String(payload.last_assistant_message || "")) || hasProofBlock(lastHandback(payload.agent_transcript_path));
       if (!ok) {
         logEvent("report_missing", { agent: agent.name, policy: reportPolicy, retry: Boolean(payload.stop_hook_active) });
         if (reportPolicy === "enforce" && !payload.stop_hook_active) {
@@ -2063,11 +2096,19 @@ function findJsonl(dir, acc = []) {
 // whether the agent opened its PLAYBOOK, and the last text it said.
 function scanTranscript(file) {
   const byId = new Map();
-  const r = { out: 0, turns: 0, models: {}, playbookRead: false, lastText: "", first: null, last: null, dispatches: [], limits: [] };
+  const r = { out: 0, turns: 0, models: {}, playbookRead: false, lastText: "", lastHandback: null, first: null, last: null, dispatches: [], limits: [], gateOpen: [] };
   const stamps = [];
   const cmdCounts = {};
   for (const line of fs.readFileSync(file, "utf8").split("\n")) {
     if (!line) continue;
+    // The SubagentStop gate's output lands in the transcript as a hook attachment. When a check has failed three
+    // times in a row its circuit breaker lets results through unchecked; that has to be visible, or a stale seal
+    // quietly turns the gate off for every run after it.
+    if (line.includes("circuit breaker tripped") || line.includes("(fail-open")) {
+      const m = line.match(/subagent-gate: '([^']{1,120})' has failed \d+ times in a row - circuit breaker tripped/);
+      const name = m ? m[1] : /git status failed \(fail-open/.test(line) ? "git status" : null;
+      if (name && !r.gateOpen.includes(name)) r.gateOpen.push(name);
+    }
     const quick = line.includes('"usage"') || line.includes('"tool_use"') || line.includes('"text"');
     if (!quick) continue;
     let o;
@@ -2100,6 +2141,7 @@ function scanTranscript(file) {
     }
     for (const c of Array.isArray(m.content) ? m.content : []) {
       if (c.type === "text" && c.text) r.lastText = c.text;
+      if (c.type === "tool_use" && HANDBACK_TOOL.test(c.name || "")) r.lastHandback = handbackText(c.input) ?? r.lastHandback;
       if (c.type === "tool_use") {
         const turn = byId.get(m.id || o.uuid);
         if (turn && !turn.calls.has(c.id) && SHELL_TOOLS.test(c.name || "")) {
@@ -2281,7 +2323,8 @@ function usageReport(opts) {
       ms: s.activeMs,
       segments: s.segments,
       playbookRead: s.playbookRead,
-      reportBlock: /UNVERIFIED/.test(s.lastText) && /\b(PASS|FAIL)\b\s*[—–-]/.test(s.lastText),
+      reportBlock: hasProofBlock(s.lastText) || hasProofBlock(s.lastHandback),
+      gateOpen: s.gateOpen,
       escalated: /\[escalate:\s*[^\]]+\]/i.test((dispatchById.get(meta.toolUseId) || {}).prompt || ""),
       // null when the dispatch prompt is not in the transcripts (an older log): unknown, not "not a re-audit"
       // (only the head of the prompt: it names the kind of audit; the body may mention earlier rounds in passing)
@@ -2445,12 +2488,35 @@ function usageReport(opts) {
         : `${f.file}: ${f.blocks} blocked writes (${f.agents.join(", ")}) and no agent owns it — give it an owner or list it in roster "sharedPaths" (\`orchestrator.mjs lint\` lists every unowned file)`,
     );
   }
+  // Is the gate still checking? A seal that no longer matches makes the SubagentStop gate's tamper check fail on every
+  // run; after three failures in a row its circuit breaker lets results through unchecked. Both are silent in a live
+  // session unless something reads them back. Found in a live run: 7 of 59 guarded runs went through with the breaker
+  // open because one sealed file had been edited and nobody had re-sealed.
+  const gate = { integrity: null, openRuns: 0, openChecks: {} };
+  {
+    const v = verifyIntegrity(ROOT, roster);
+    gate.integrity = v.sealed ? (v.problems.length ? "failed" : "ok") : "unsealed";
+    if (v.sealed && v.problems.length) flags.push(`integrity seal does not match (${v.problems.slice(0, 3).join("; ")}${v.problems.length > 3 ? "; …" : ""}): until a person re-seals (\`orchestrator.mjs seal\`, needs a terminal), the gate's tamper check fails on every run, and after three in a row its circuit breaker lets results through unchecked`);
+  }
+  for (const r of runs) {
+    if (!(r.gateOpen || []).length) continue;
+    gate.openRuns++;
+    for (const c of r.gateOpen) gate.openChecks[c] = (gate.openChecks[c] || 0) + 1;
+  }
+  if (gate.openRuns) {
+    const guarded = runs.filter((r) => rosterNames.has(r.agent)).length || runs.length;
+    flags.push(`the SubagentStop gate stopped checking in ${gate.openRuns} of ${guarded} guarded runs (${Object.entries(gate.openChecks).sort((a, b) => b[1] - a[1]).map(([c, n]) => `'${c}' ${n}`).join(", ")}): a check that keeps failing trips the circuit breaker and is then let through. Fix the cause (a stale seal, a pre-existing failure, an uncommitted diff) and re-run, rather than treating those results as checked`);
+  }
   // Cost, in relative units, because the question that matters is cost per SOLVED change, not tokens per run. Weights are
   // assumptions you can set in roster "costWeights": model multipliers (cheapest = Haiku) and per-token ratios (output
-  // costs several times an input token; a cache read a tenth). Commits stand in for solved changes.
+  // costs several times an input token; a cache read a small fraction). Commits stand in for solved changes.
+  // Defaults follow the published list-price ratios of the current model generation (checked 2026-11): the middle
+  // tier is 1, the top tier 2x, the light tier 0.05x, the largest tier 4x; output 5x an input token, a cache read
+  // 0.05x, a cache write 1.25x. They were Haiku 0.33x and a cache read 0.1x; cache reads are most of a coding
+  // agent's tokens, so that weight alone roughly doubled their share of the cost.
   const cw = roster.costWeights || {};
-  const mult = { haiku: 0.33, sonnet: 1, opus: 2, fable: 5, ...(cw.models || {}) };
-  const tw = { input: 1, cacheWrite: 1.25, cacheRead: 0.1, output: 5, ...(cw.tokens || {}) };
+  const mult = { haiku: 0.05, sonnet: 1, opus: 2, fable: 4, ...(cw.models || {}) };
+  const tw = { input: 1, cacheWrite: 1.25, cacheRead: 0.05, output: 5, ...(cw.tokens || {}) };
   const famOf = (m) => (/fable/i.test(m || "") ? "fable" : /opus/i.test(m || "") ? "opus" : /haiku/i.test(m || "") ? "haiku" : /sonnet/i.test(m || "") ? "sonnet" : "sonnet");
   const costOf = (r) => (mult[famOf(r.actualModel)] ?? 1) * (r.freshInput * tw.input + r.cacheCreate * tw.cacheWrite + r.cacheRead * tw.cacheRead + r.out * tw.output);
   const unitsByAgent = {};
@@ -2466,10 +2532,30 @@ function usageReport(opts) {
   const totalUnits = runCosts.reduce((a, c) => a + c, 0);
   const sortedCosts = [...runCosts].sort((a, b) => a - b);
   const firstRunAt = Math.min(...runs.flatMap((r) => (r.segments || []).map((x) => x[0])).concat([Infinity]));
+  // Commits are counted from the first run the transcripts still hold, never from further back: Claude Code prunes
+  // old transcripts, and counting `--days 60` of commits against a few days of runs divided the cost by every commit
+  // of the older period (seen in a live run: about a sixth of the real cost per commit).
   let commits = null;
+  let coverageFrom = null;
   if (Number.isFinite(firstRunAt)) {
-    const g = spawnSync("git", ["rev-list", "--count", "--no-merges", "--since=" + new Date(since || firstRunAt).toISOString(), "HEAD"], { cwd: ROOT, encoding: "utf8" });
+    const from = Math.max(since || 0, firstRunAt);
+    const g = spawnSync("git", ["rev-list", "--count", "--no-merges", "--since=" + new Date(from).toISOString(), "HEAD"], { cwd: ROOT, encoding: "utf8" });
     commits = g.status === 0 ? Number(g.stdout.trim()) || 0 : null;
+    if (since && firstRunAt - since > 86400000) {
+      coverageFrom = new Date(firstRunAt).toISOString();
+      let older = null;
+      if (fs.existsSync(EVENTS_PATH)) {
+        for (const line of fs.readFileSync(EVENTS_PATH, "utf8").split("\n")) {
+          if (!line.includes('"subagent_stop"')) continue;
+          const ts = (line.match(/"ts":"([^"]+)"/) || [])[1];
+          if (ts && Date.parse(ts) >= since && Date.parse(ts) < firstRunAt) {
+            older = ts;
+            break;
+          }
+        }
+      }
+      flags.push(`the transcripts only reach back to ${coverageFrom.slice(0, 10)}, not the ${opts.days} days asked for (Claude Code removes old transcripts), so every figure here covers that shorter span and commits are counted from it${older ? `; .agent-team/events.jsonl still holds per-run token totals from ${older.slice(0, 10)} (one subagent_stop line per stop, the last one per agentId is the run's total)` : ""}`);
+    }
   }
   const byAgentRows = Object.entries(unitsByAgent).sort((a, b) => b[1] - a[1]).map(([agent, units]) => ({ agent, units: Math.round(units), share: totalUnits ? Math.round((100 * units) / totalUnits) : 0 }));
   const verifyShare = roster.securityAgent && totalUnits ? Math.round((100 * (unitsByAgent[roster.securityAgent] || 0)) / totalUnits) : 0;
@@ -2478,6 +2564,7 @@ function usageReport(opts) {
     units: Math.round(totalUnits),
     commits,
     perCommit: commits ? Math.round(totalUnits / commits) : null,
+    coverageFrom,
     p90Run: sortedCosts.length ? Math.round(sortedCosts[Math.min(sortedCosts.length - 1, Math.floor(sortedCosts.length * 0.9))]) : 0,
     byModelPct: Object.fromEntries(Object.entries(unitsByModel).map(([k, v]) => [k, totalUnits ? Math.round((100 * v) / totalUnits) : 0])),
     byAgent: byAgentRows,
@@ -2507,7 +2594,7 @@ function usageReport(opts) {
     }
     routing.escalationRatePct = routing.dispatches ? Math.round((100 * routing.escalated) / routing.dispatches) : 0;
   }
-  return { dir, days: opts.days || null, mainOut, totalRuns, totalOut, byModel, per: rows, flags, concurrency, limits, ownership: friction, context, cost, routing };
+  return { dir, days: opts.days || null, mainOut, totalRuns, totalOut, byModel, per: rows, flags, concurrency, limits, ownership: friction, context, cost, routing, gate };
 }
 
 function printUsage(rep) {

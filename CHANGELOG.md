@@ -3,6 +3,37 @@
 Generated projects record the version they were scaffolded from in `.agent-team/scaffold-version`, so a
 retrofit (SKILL.md step 8) knows which template generation it is diffing against.
 
+## 1.9.1 — 2026-11-26
+
+Found measuring a real project's whole run history (about 300 subagent runs over five weeks) against its git log
+and audit ledger. Routing worked: cost per commit fell by about 45% from 1.6.0 to 1.9.0. But four of the numbers
+`usage` and the hooks reported were wrong, and the gate's own failures were invisible.
+
+### Fixed
+- **Reports handed back through a tool were treated as missing their proof block.** A subagent can deliver its report
+  through a hand-back tool (a `tool_use` named like `SubagentHandback`) and then say one short line. The SubagentStop
+  hook read only `last_assistant_message`, so it sent valid reports back for a second copy, and `usage` showed 0–13% of
+  reports carrying the block when the real figure was 69%. Both now accept the last hand-back's text too.
+- **`usage --days N` divided the cost by commits the transcripts did not cover.** Claude Code removes old transcripts,
+  so a long window held a few days of runs and every commit of the whole window: cost per commit came out at about a
+  sixth of the real figure. Commits are now counted from the first run the transcripts hold. When that is later than
+  the window asked for, `cost.coverageFrom` is set and a flag says so, pointing at `events.jsonl` for older per-run totals.
+- **Empty stops were logged as runs.** A SubagentStop with no agent type and no turns was logged as an `(unknown)` run of
+  zero cost (259 of them in one log), which inflated run counts and shrank per-run averages. These are no longer logged.
+- **Default price weights updated to current list-price ratios:** a cache read is 0.05 of an input token (was 0.1), the
+  light tier 0.05 of the middle tier (was 0.33), the largest tier 4x (was 5x). The top tier stays 2x and output 5x.
+  Cache reads are most of a coding agent's tokens, so the old weight about doubled their share of the cost.
+  `roster.costWeights` still overrides every value.
+
+### Added
+- **`usage` reports whether the gate is still checking.** It flags a seal that no longer matches the sealed files (the
+  tamper check then fails on every run until a person re-seals), and runs where a SubagentStop gate check tripped its
+  circuit breaker and was let through unchecked, by check name. `--json` carries both as `gate`.
+
+### Not done
+- `usage` still reads only transcripts. Rebuilding older periods from `events.jsonl` is left to the reader (the flag
+  says where the data is).
+
 ## 1.9.0 — 2026-11-16
 
 ### Added

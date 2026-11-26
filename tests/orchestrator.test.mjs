@@ -1698,3 +1698,104 @@ test("templates: plain-words-first and picture-first habits are in the AGENTS te
   assert.match(read("assets", "security-audit-log.md"), /^Plain summary: <one or two short sentences/m);
   assert.match(read("references", "REFERENCE.md"), /## Explaining things to people/);
 });
+
+// ---- 1.9.1: reports handed back through a tool, empty stop events, commit span, price weights, gate health ----
+const PROOF = "CHECKS\n1. PASS — typecheck — evidence: exit 0\nUNVERIFIED: none";
+function handbackTranscript(file, { handbacks = [], tail = "Done." } = {}) {
+  // a subagent that hands its report back through a tool, then says one short line
+  const at = (s) => new Date(Date.UTC(2026, 0, 1, 0, 0, s)).toISOString();
+  const lines = handbacks.map((msg, i) => JSON.stringify({ type: "assistant", timestamp: at(i), message: { id: "h" + i, model: "claude-sonnet-5-5", usage: { output_tokens: 10 }, content: [{ type: "tool_use", id: "tu" + i, name: "SubagentHandback", input: { message: msg } }] } }));
+  lines.push(JSON.stringify({ type: "assistant", timestamp: at(50), message: { id: "t1", model: "claude-sonnet-5-5", usage: { output_tokens: 2 }, content: [{ type: "text", text: tail }] } }));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, lines.join("\n") + "\n");
+}
+
+test("hook SubagentStop: a proof block delivered through a hand-back tool is accepted; the last hand-back counts, not an earlier one", () => {
+  const p = makeProject();
+  const t = path.join(p.home, "hb", "agent.jsonl");
+  const stop = () => hook(p, "SubagentStop", { agent_type: "worker", agent_id: "h1", agent_transcript_path: t, last_assistant_message: "Done.", stop_hook_active: false });
+  handbackTranscript(t, { handbacks: [PROOF] });
+  assert.equal(stop().status, 0, "the report the caller received has the block, though the last text does not");
+  assert.ok(!has(p, "report_missing"));
+  handbackTranscript(t, { handbacks: ["All done, tests pass."] });
+  assert.equal(stop().status, 2, "a hand-back without the block is still sent back");
+  handbackTranscript(t, { handbacks: ["no block", PROOF] });
+  assert.equal(stop().status, 0, "the re-sent hand-back is what counts");
+});
+
+test("usage: the report-block column counts a proof block that was handed back through a tool", () => {
+  const p = makeProject();
+  const t = path.join(p.home, "hbu");
+  fakeTranscripts(t, [{ id: "a", type: "worker", model: "claude-sonnet-5-5", out: 10, report: false }]);
+  handbackTranscript(path.join(t, "sess1", "subagents", "agent-a.jsonl"), { handbacks: [PROOF] });
+  const rep = JSON.parse(run(p, ["usage", "--json", "--transcripts", t]).out);
+  assert.equal(rep.per.find((x) => x.agent === "worker").reportBlock, 1);
+});
+
+test("hook SubagentStop: a stop with no agent type and an empty transcript is not logged as a run; a typed one still is", () => {
+  const p = makeProject();
+  hook(p, "SubagentStop", { agent_id: "x1", last_assistant_message: "" });
+  assert.equal(events(p).filter((e) => e.type === "subagent_stop").length, 0);
+  hook(p, "SubagentStop", { agent_type: "general-purpose", agent_id: "x2", last_assistant_message: "" });
+  assert.equal(events(p).filter((e) => e.type === "subagent_stop").length, 1);
+});
+
+test("usage --days: commits are counted from the first run the transcripts hold, and the shorter span is flagged", () => {
+  const p = makeProject();
+  // 3 commits 20 days ago, 1 commit now; the transcripts only reach back 2 hours
+  const old = new Date(Date.now() - 20 * 86400000).toISOString();
+  for (let i = 0; i < 3; i++) {
+    fs.writeFileSync(path.join(p.dir, "src-old-" + i + ".txt"), String(i));
+    git(p.dir, "add", "-A");
+    execFileSync("git", ["commit", "-q", "-m", "old " + i], { cwd: p.dir, env: { ...process.env, GIT_AUTHOR_DATE: old, GIT_COMMITTER_DATE: old } });
+  }
+  const recent = new Date(Date.now() - 2 * 3600e3);
+  const t = path.join(p.home, "span");
+  const sub = path.join(t, "sess1", "subagents");
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, "agent-r.jsonl"), JSON.stringify({ type: "assistant", timestamp: recent.toISOString(), message: { id: "m", model: "claude-sonnet-5-5", usage: { input_tokens: 10, output_tokens: 10 }, content: [] } }) + "\n");
+  fs.writeFileSync(path.join(sub, "agent-r.meta.json"), JSON.stringify({ agentType: "worker" }));
+  fs.writeFileSync(path.join(t, "sess1.jsonl"), "");
+  fs.writeFileSync(path.join(p.dir, "src-new.txt"), "n");
+  git(p.dir, "add", "-A");
+  git(p.dir, "commit", "-q", "-m", "new");
+  const rep = JSON.parse(run(p, ["usage", "--json", "--days", "30", "--transcripts", t]).out);
+  assert.equal(rep.cost.commits, 1, "only the commit inside the span the transcripts cover");
+  assert.ok(rep.cost.coverageFrom);
+  assert.ok(rep.flags.some((f) => /transcripts only reach back to .* not the 30 days asked for/.test(f)), rep.flags.join("\n"));
+});
+
+test("usage: default price weights follow current list ratios (a cache read 0.05 of an input token, the light tier 0.05 of the middle)", () => {
+  const p = makeProject();
+  const t = path.join(p.home, "w");
+  const sub = path.join(t, "sess1", "subagents");
+  fs.mkdirSync(sub, { recursive: true });
+  const runOf = (id, model, usage) => {
+    fs.writeFileSync(path.join(sub, `agent-${id}.jsonl`), JSON.stringify({ type: "assistant", timestamp: "2026-01-01T00:00:00Z", message: { id: "m" + id, model, usage, content: [] } }) + "\n");
+    fs.writeFileSync(path.join(sub, `agent-${id}.meta.json`), JSON.stringify({ agentType: "worker" }));
+  };
+  runOf("a", "claude-sonnet-5-5", { input_tokens: 0, cache_read_input_tokens: 1000, output_tokens: 0 });
+  runOf("b", "claude-haiku-5-5", { input_tokens: 1000, output_tokens: 0 });
+  fs.writeFileSync(path.join(t, "sess1.jsonl"), "");
+  const rep = JSON.parse(run(p, ["usage", "--json", "--transcripts", t]).out);
+  assert.equal(rep.cost.units, 100, "1000 cache-read sonnet tokens = 50, 1000 haiku input tokens = 50");
+});
+
+test("usage: a seal that no longer matches, and gate checks let through by the circuit breaker, are flagged", () => {
+  const p = makeProject();
+  assert.equal(seal(p).status, 0);
+  const t = path.join(p.home, "gate");
+  fakeTranscripts(t, [{ id: "a", type: "worker", model: "claude-sonnet-5-5", out: 10, report: true }, { id: "b", type: "worker", model: "claude-sonnet-5-5", out: 10, report: true }]);
+  let rep = JSON.parse(run(p, ["usage", "--json", "--transcripts", t]).out);
+  assert.equal(rep.gate.integrity, "ok");
+  assert.equal(rep.gate.openRuns, 0);
+  assert.ok(!rep.flags.some((f) => /integrity seal|stopped checking/.test(f)));
+  fs.appendFileSync(path.join(p.dir, ".claude", "agents", "worker.md"), "\nedited after the seal\n");
+  const trip = JSON.stringify({ type: "attachment", attachment: { type: "hook_success", hookName: "SubagentStop", content: "subagent-gate: 'protected files changed' has failed 3 times in a row - circuit breaker tripped, failing OPEN rather than loop again." } });
+  fs.appendFileSync(path.join(t, "sess1", "subagents", "agent-a.jsonl"), trip + "\n");
+  rep = JSON.parse(run(p, ["usage", "--json", "--transcripts", t]).out);
+  assert.equal(rep.gate.integrity, "failed");
+  assert.deepEqual(rep.gate.openChecks, { "protected files changed": 1 });
+  assert.ok(rep.flags.some((f) => /integrity seal does not match \(changed: \.claude\/agents\/worker\.md\)/.test(f)), rep.flags.join("\n"));
+  assert.ok(rep.flags.some((f) => /stopped checking in 1 of 2 guarded runs \('protected files changed' 1\)/.test(f)), rep.flags.join("\n"));
+});
