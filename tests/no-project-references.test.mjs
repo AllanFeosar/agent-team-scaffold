@@ -44,7 +44,9 @@ function localTerms() {
 
 function trackedFiles() {
   try {
-    return execFileSync("git", ["ls-files", "-z"], { cwd: REPO, encoding: "utf8" }).split("\0").filter(Boolean);
+    // safe.directory for this one read-only listing: a checkout owned by another account (a copied folder, another
+    // Windows user) makes git refuse the repo, and the walk below would then scan ignored files too.
+    return execFileSync("git", ["-c", "safe.directory=*", "ls-files", "-z"], { cwd: REPO, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean);
   } catch {
     // Not a git checkout (e.g. a copied skill folder): walk the tree instead.
     const out = [];
@@ -65,6 +67,7 @@ test("no consuming-project name, path, ID or domain vocabulary appears in any tr
   const patterns = [...BUILTIN, ...localTerms()];
   const hits = [];
   for (const rel of trackedFiles()) {
+    if (rel === ".private-terms") continue; // the list of names to catch is never a leak of them
     const abs = path.join(REPO, rel);
     if (!fs.existsSync(abs)) continue;
     const buf = fs.readFileSync(abs);
