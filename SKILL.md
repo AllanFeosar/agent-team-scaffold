@@ -389,11 +389,16 @@ the cross-cutting ones in `sharedPaths`.
 roughly turns times context, and context grows each turn. `usage` shows cache reads against output, context per turn,
 the share of turns that made a single tool call, and how much of the total sits in runs over 80 turns. The cheapest
 levers, in order of measured effect: audit repeated shapes once (`auditPatterns`), put independent calls in one turn
-(the SubagentStart hook now says so; `economyHint`, `turnBudget`), and split long runs at a clean point.
+(the SubagentStart hook now says so; `economyHint`, `turnBudget`, `turnBudgetByModel`), and split long runs at a clean
+point. Two more are easy to miss: the orchestrating session itself (`usage` reports its share and peak context; start
+a fresh one past `orchestratorContextLimit`), and skills preloaded through an agent's `skills:` list, each loaded in
+full into every run (`lint` warns past `maxPreloadedSkills`).
 
 **Loops.** A run that repeats one shell command dozens of times is polling a background job, and each poll is a full turn.
 `usage` flags it; the PreToolUse hook's loop-breaker (`loopPolicy`, `loopThreshold`; needs a `Bash|PowerShell` matcher in
-`.claude/settings.json`) refuses the 15th identical command and tells the agent to run the job in the foreground.
+`.claude/settings.json`) refuses the 15th identical command and tells the agent to run the job in the foreground. The
+same hook judges files a shell command writes by the Write/Edit ownership rules (`shellWritePolicy`: warn by default,
+`enforce` to refuse).
 
 **Routing: effort first, then the model.** How hard a model thinks is a cheaper dial than which model it is, and it keeps
 the prompt cache. The AGENTS.md template has a route table (quick, build, deep, re-check, escalate) giving each a tier and

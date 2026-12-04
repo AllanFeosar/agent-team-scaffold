@@ -288,6 +288,12 @@ entries in one layer show where the job is genuinely hard.
   checking. Review the rules above against it every few weeks; rules go stale.
 - **Every specialist's final report ends with the playbook's proof block** (`PASS|FAIL — <check> — evidence: …`
   per check, then `UNVERIFIED`). The stop hook sends a report without it back once.
+- **Keep the orchestrating session short.** It runs on the top tier and every turn re-reads everything the specialists
+  reported, so it costs as much as the specialists themselves (measured in two projects: 46% of the whole spend; one
+  session ran 10 days and reached 880k tokens of context). At a clean point (after a commit, with `STATUS.md` and the
+  handoff files current) end the session and start a fresh one once its context passes ~300k
+  (`orchestratorContextLimit`; `usage` reports it). Ask specialists for a short reply that points at their handoff
+  file, not a copy of it; read the file only when you act on it.
 - **Never poll a background job.** Run a long job in the foreground with a long timeout (split a suite that needs over
   10 minutes into chunks), or wait once with a single blocking command, and read the result. Every poll is a full turn
   that re-reads the whole conversation: one run spent 348 of its 468 shell calls re-checking one job's output (24% of a

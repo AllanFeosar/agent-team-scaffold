@@ -56,6 +56,7 @@ fail_gate() {
         exit 0
     fi
     set_gate_count "$check" "$count"
+    set_tree_verdict fail
 
     echo "Self-verification gate failed: $check (attempt $count of $GATE_FAIL_BUDGET before this fails open)" >&2
     echo "$output" | tail -60 >&2
@@ -66,6 +67,47 @@ fail_gate() {
 porcelain="$(git status --porcelain 2>/dev/null)"
 [ $? -ne 0 ] && fail_open "git status failed"
 [ -z "$porcelain" ] && exit 0
+
+# Which run is stopping (the hook's stdin payload; empty when run by hand). No jq needed.
+agent_id=""
+if [ ! -t 0 ]; then
+    agent_id="$(cat 2>/dev/null | tr -d '\n' | sed -n 's/.*"agent_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+fi
+
+# Tree fingerprint: a hash of every uncommitted change (the tracked diff plus each untracked file's content),
+# leaving out the gate's own state and the orchestrator's runtime files, which change on every hook call.
+# Several agents share one working tree, so this gate sees every uncommitted change, not just the stopping
+# agent's. Without it, a read-only run (an audit, a council advisor) that stopped after another agent's
+# failing change was sent back to fix work that was not its own, and its real answer was lost.
+GATE_EXCLUDE=(':!.claude/hooks/.subagent-gate-state*' ':!.claude/worktrees' ':!.agent-team/events.jsonl' ':!.agent-team/stamps.json' ':!.agent-team/STOP' ':!.agent-team/integrity.json' ':!.agent-team/worktrees' ':!.agent-team/evals/results-*')
+tree_fp="$({
+    git diff HEAD --no-color --no-ext-diff -- . "${GATE_EXCLUDE[@]}" 2>/dev/null
+    echo "--untracked--"
+    git ls-files --others --exclude-standard -- . "${GATE_EXCLUDE[@]}" 2>/dev/null | while IFS= read -r f; do
+        echo "$f $(git hash-object -- "$f" 2>/dev/null)"
+    done
+} | git hash-object --stdin 2>/dev/null)"
+
+set_tree_verdict() {
+    mkdir -p "$GATE_STATE_DIR" 2>/dev/null
+    printf '%s\n%s\n%s\n' "$tree_fp" "$1" "$agent_id" > "$GATE_STATE_DIR/__tree" 2>/dev/null || true
+}
+
+# The tree is exactly as the last check left it, so this run changed nothing that check could attribute to
+# it: let it through when that check passed, or when it was made for a DIFFERENT run (this one is read-only
+# or finished alongside the one that failed). The run that failed it is still sent back: stopping again
+# without changing anything does not get a failure past the gate.
+if [ -n "$tree_fp" ] && [ -f "$GATE_STATE_DIR/__tree" ]; then
+    prior_fp="$(sed -n 1p "$GATE_STATE_DIR/__tree")"
+    prior_verdict="$(sed -n 2p "$GATE_STATE_DIR/__tree")"
+    prior_agent="$(sed -n 3p "$GATE_STATE_DIR/__tree")"
+    if [ "$prior_fp" = "$tree_fp" ]; then
+        if [ "$prior_verdict" = "pass" ] || { [ -n "$agent_id" ] && [ -n "$prior_agent" ] && [ "$prior_agent" != "$agent_id" ]; }; then
+            echo "subagent-gate: no change to the working tree since the last check ($prior_verdict), so this run changed nothing that check could attribute to it; letting the result through"
+            exit 0
+        fi
+    fi
+fi
 
 # Tamper check: has the gate's own config (roster.json, hooks, agent files, playbooks) changed since a
 # person sealed it? A subagent that can edit its own check can make any check pass. Skipped (fail open)
@@ -109,6 +151,7 @@ fi
 # Reached here without any fail_gate call — every matched layer's check
 # passed clean this run. Clear all accumulated failure counts rather than
 # let a stale count from an already-resolved issue silently count toward a
-# future, unrelated circuit-breaker trip.
+# future, unrelated circuit-breaker trip; keep only the tree's pass verdict.
 rm -rf "$GATE_STATE_DIR" 2>/dev/null
+set_tree_verdict pass
 exit 0

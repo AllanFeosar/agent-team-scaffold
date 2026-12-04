@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
@@ -1798,4 +1798,164 @@ test("usage: a seal that no longer matches, and gate checks let through by the c
   assert.deepEqual(rep.gate.openChecks, { "protected files changed": 1 });
   assert.ok(rep.flags.some((f) => /integrity seal does not match \(changed: \.claude\/agents\/worker\.md\)/.test(f)), rep.flags.join("\n"));
   assert.ok(rep.flags.some((f) => /stopped checking in 1 of 2 guarded runs \('protected files changed' 1\)/.test(f)), rep.flags.join("\n"));
+});
+
+// ---- 1.10.0: false refusals measured in two live projects ----
+test("hook SubagentStop: 'PASS: …', '**PASS** — …' and a 'Not verified' list are proof blocks too (21 of 48 sent-back reports were in these forms)", () => {
+  const p = makeProject();
+  const stop = (msg) => hook(p, "SubagentStop", { agent_type: "worker", agent_id: "f1", last_assistant_message: msg, stop_hook_active: false });
+  assert.equal(stop("## CHECKS / UNVERIFIED\n- PASS: `tsc --noEmit` — no errors.\n- FAIL: lint. 2 warnings.\n- UNVERIFIED: none").status, 0);
+  assert.equal(stop("- **PASS** — typecheck — evidence: exit 0\n**UNVERIFIED**\n- e2e").status, 0);
+  assert.equal(stop("- PASS — unit tests — 31 passed\nNot verified: I did not run the e2e suite.").status, 0);
+  assert.equal(stop("All good, everything passes and nothing is unverified").status, 2, "prose with neither a PASS/FAIL line is still sent back");
+  assert.ok(!events(p).filter((e) => e.type === "report_missing").some((e) => !e.agentId), "report_missing names the run");
+});
+
+test("hook SubagentStop: a run that already delivered its report is not sent back for a short message after it (background job woke it, or a follow-up)", () => {
+  const p = makeProject();
+  const t = path.join(p.home, "delivered.jsonl");
+  const a = (id, content) => JSON.stringify({ type: "assistant", timestamp: "2026-01-01T00:00:00Z", message: { id, model: "claude-sonnet-5-5", usage: { output_tokens: 5 }, content } });
+  const report = "Done.\n- PASS: typecheck — exit 0\nUNVERIFIED: none";
+  fs.writeFileSync(t, [a("m1", [{ type: "text", text: report }]), a("m2", [{ type: "text", text: "No change." }])].join("\n") + "\n");
+  const r = hook(p, "SubagentStop", { agent_type: "worker", agent_id: "d1", agent_transcript_path: t, last_assistant_message: "No change.", stop_hook_active: false });
+  assert.equal(r.status, 0, r.out);
+  assert.ok(!has(p, "report_missing"));
+  // delivered through a hand-back tool counts the same way
+  const h = path.join(p.home, "handback.jsonl");
+  fs.writeFileSync(h, [a("h1", [{ type: "tool_use", id: "x", name: "SubagentHandback", input: { message: report } }]), a("h2", [{ type: "text", text: "The background grep finished; nothing changes." }])].join("\n") + "\n");
+  assert.equal(hook(p, "SubagentStop", { agent_type: "worker", agent_id: "d2", agent_transcript_path: h, last_assistant_message: "The background grep finished; nothing changes." }).status, 0);
+  // and a run that never delivered one is still sent back
+  const n = path.join(p.home, "never.jsonl");
+  fs.writeFileSync(n, a("n1", [{ type: "text", text: "Now edit app.ts." }]) + "\n");
+  assert.equal(hook(p, "SubagentStop", { agent_type: "worker", agent_id: "d3", agent_transcript_path: n, last_assistant_message: "Done." }).status, 2);
+});
+
+test("loop-breaker: commands sharing a long `cd <path> &&` prefix are different commands; the logged verb is the real one", () => {
+  const p = makeProject({ roster: { loopThreshold: 3 } });
+  const prefix = `cd "${"C:/very/long/project/path/".repeat(8)}" && `;
+  assert.ok(prefix.length > 160);
+  for (const c of ["git status", "git diff --stat", "npm test", "npx tsc --noEmit", "ls src"]) assert.equal(shell(p, prefix + c).status, 0, c);
+  assert.ok(!has(p, "loop_detected"), "five different commands are not a loop");
+  for (let i = 0; i < 2; i++) assert.equal(shell(p, prefix + "tail -c 100 out.log").status, 0);
+  assert.equal(shell(p, prefix + "tail -c 999 out.log").status, 2, "the same poll behind the prefix is still caught");
+  assert.equal(events(p).find((e) => e.type === "loop_detected").verb, "tail");
+});
+
+test("hook state: parallel runs keep their own counts (one shared state file lost updates under contention)", async () => {
+  const p = makeProject({ roster: { loopThreshold: 10 } });
+  const call = (agentId) =>
+    new Promise((resolve) => {
+      const c = spawn("node", [path.join(p.dir, ".agent-team", "orchestrator.mjs"), "hook", "PreToolUse"], { cwd: p.dir, env: { ...process.env, HOME: p.home, USERPROFILE: p.home } });
+      c.on("close", resolve);
+      c.stdin.end(JSON.stringify({ tool_name: "Bash", tool_input: { command: "tail -c 1 out" }, agent_id: agentId, agent_type: "worker", cwd: p.dir }));
+    });
+  const chain = async (agentId) => {
+    for (let i = 0; i < 10; i++) await call(agentId);
+  };
+  await Promise.all(["r1", "r2", "r3", "r4", "r5", "r6"].map(chain));
+  const loops = events(p).filter((e) => e.type === "loop_detected").map((e) => e.agentId).sort();
+  assert.deepEqual(loops, ["r1", "r2", "r3", "r4", "r5", "r6"], "every run reached its own 10th call");
+});
+
+test("hook SubagentStart: turnBudgetByModel sets the budget for the model the dispatch asked for, else the declared one", () => {
+  const p = makeProject({ roster: { turnBudget: 40, turnBudgetByModel: { haiku: 50, sonnet: 35, opus: 30 } } });
+  const ctx = (id) => JSON.parse(hook(p, "SubagentStart", { agent_type: "worker", agent_id: id }).out).hookSpecificOutput.additionalContext;
+  assert.match(ctx("s1"), /about 35 turns/, "worker declares sonnet");
+  hook(p, "PreToolUse", { tool_name: "Agent", tool_input: { subagent_type: "worker", model: "haiku", prompt: "x" } });
+  assert.match(ctx("s2"), /about 50 turns/, "the dispatch asked for haiku");
+  assert.match(ctx("s3"), /about 35 turns/, "used once, then back to the declared model");
+  setRoster(p, { turnBudgetByModel: { opus: 30 } });
+  assert.match(ctx("s4"), /about 40 turns/, "a model without an entry falls back to turnBudget");
+});
+
+test("lint: an agent that preloads more skills than maxPreloadedSkills is warned", () => {
+  const md = AGENT_MD.replace("skills:\n  - some-skill", "skills:\n" + ["a", "b", "c", "d", "e"].map((s) => "  - " + s).join("\n"));
+  const p = makeProject({ files: { ".claude/agents/worker.md": md } });
+  assert.match(run(p, ["lint"]).out, /preloads 5 skills \(limit 4/);
+  setRoster(p, { maxPreloadedSkills: 6 });
+  assert.doesNotMatch(run(p, ["lint"]).out, /preloads 5 skills/);
+});
+
+test("usage: the orchestrating session's own cost and peak context are reported, and flagged when it dominates", () => {
+  const p = makeProject();
+  const t = path.join(p.home, "transcripts");
+  fakeTranscripts(t, [{ id: "a", type: "worker", model: "claude-sonnet-5-5", out: 1000, report: true }]);
+  const big = [];
+  for (let i = 0; i < 30; i++) big.push(JSON.stringify({ type: "assistant", timestamp: "2026-01-01T00:0" + (i % 10) + ":00Z", message: { id: "o" + i, model: "claude-opus-5-5", usage: { input_tokens: 10, output_tokens: 500, cache_read_input_tokens: 200000 + i * 10000, cache_creation_input_tokens: 2000 }, content: [{ type: "text", text: "ok" }] } }));
+  fs.appendFileSync(path.join(t, "sess1.jsonl"), big.join("\n") + "\n");
+  const rep = JSON.parse(run(p, ["usage", "--json", "--transcripts", t]).out);
+  assert.ok(rep.cost.orchestrator.sharePct > 50, JSON.stringify(rep.cost.orchestrator));
+  assert.ok(rep.cost.orchestrator.peakContext >= 490000);
+  assert.ok(rep.flags.some((f) => /orchestrating session is \d+% of the cost/.test(f)), rep.flags.join("\n"));
+  assert.equal(rep.mainOut.msgs, undefined, "raw messages are not part of the report");
+  assert.match(run(p, ["usage", "--transcripts", t]).out, /orchestrating session\(s\): .* peak context ~\d+k/);
+});
+
+// The gate sees the whole shared tree. A run whose stop finds the tree exactly as the last check left it changed
+// nothing that check could blame on it.
+function treeGateCases(runGate, p) {
+  fs.writeFileSync(path.join(p.dir, "fail.flag"), "x");
+  assert.equal(runGate("A").status, 2, "run A's change fails the layer check");
+  const b = runGate("B");
+  assert.equal(b.status, 0, "run B, stopping on the same tree, is not blamed: " + b.out);
+  assert.match(b.out, /no change to the working tree since the last check/);
+  assert.equal(runGate("A").status, 2, "run A stopping again without a change is still sent back");
+  fs.rmSync(path.join(p.dir, "fail.flag"));
+  fs.writeFileSync(path.join(p.dir, "ok.txt"), "x");
+  assert.equal(runGate("A").status, 0);
+  assert.match(runGate("C").out, /no change to the working tree since the last check \(pass\)/, "a passed tree is not re-checked");
+}
+
+test("SubagentStop gate (sh): a run is not sent back for a failure it did not cause (unchanged tree)", () => {
+  const tpl = fs.readFileSync(path.join(REPO, "assets", "subagent-gate.sh.template"), "utf8");
+  const cut = tpl.indexOf("# One block per agent layer");
+  const tail = tpl.slice(tpl.indexOf("# Reached here without any fail_gate call"));
+  const gate = tpl.slice(0, cut) + '\nif [ -f fail.flag ]; then fail_gate "layer check" "boom"; fi\n' + tail;
+  const p = makeProject({ files: { ".claude/hooks/gate.sh": gate } });
+  const runGate = (id) => {
+    const r = spawnSync("bash", [".claude/hooks/gate.sh"], { cwd: p.dir, encoding: "utf8", input: JSON.stringify({ agent_id: id, hook_event_name: "SubagentStop" }), env: { ...process.env, HOME: p.home, USERPROFILE: p.home } });
+    return { status: r.status, out: r.stdout + r.stderr };
+  };
+  treeGateCases(runGate, p);
+});
+
+test("SubagentStop gate (PowerShell): a run is not sent back for a failure it did not cause (unchanged tree)", { skip: process.platform !== "win32" }, () => {
+  const tpl = fs.readFileSync(path.join(REPO, "assets", "subagent-gate.ps1.template"), "utf8");
+  const cut = tpl.indexOf("<# One block per agent layer");
+  const tail = tpl.slice(tpl.indexOf("# Reached here without any Fail-Gate call"));
+  const gate = tpl.slice(0, cut) + '\nif (Test-Path fail.flag) { Fail-Gate "layer check" "boom" }\n' + tail;
+  const p = makeProject({ files: { ".claude/hooks/gate.ps1": gate } });
+  const runGate = (id) => {
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".claude/hooks/gate.ps1"], { cwd: p.dir, encoding: "utf8", input: JSON.stringify({ agent_id: id }), env: { ...process.env, HOME: p.home, USERPROFILE: p.home } });
+    return { status: r.status, out: r.stdout + r.stderr };
+  };
+  treeGateCases(runGate, p);
+  assert.ok(!fs.readdirSync(path.join(p.dir, ".claude", "hooks")).some((f) => f.endsWith(".tmp")), "no temp state file is left behind");
+});
+
+test("shell writes: judged by the Write/Edit rules; warn by default, refused under enforce; reads, cd, heredocs and paths outside the repo handled", () => {
+  const p = makeProject(); // worker owns src/**
+  const sh = (command, over = {}) => shell(p, command, over);
+  const shellEvents = () => events(p).filter((e) => e.via === "shell");
+  assert.equal(sh("echo hi > docs/notes.md").status, 0, "default policy is warn");
+  assert.deepEqual(shellEvents().map((e) => [e.type, e.file, e.policy]), [["ownership_violation", "docs/notes.md", "warn"]]);
+  setRoster(p, { shellWritePolicy: "enforce" });
+  const refused = sh("cp build/out.txt docs/out.txt");
+  assert.equal(refused.status, 2);
+  assert.match(refused.out, /docs\/out\.txt \(written by this shell command\) is outside worker's ownership/);
+  assert.equal(sh("sed -i 's/a/b/' docs/x.md").status, 2, "sed -i");
+  assert.equal(sh("cd docs && touch y.md").status, 2, "a cd earlier in the command is followed");
+  assert.equal(sh("cd src && touch y.md").status, 0, "src/y.md is owned");
+  assert.equal(sh("Set-Content -Path docs/z.md -Value 1", { tool_name: "PowerShell" }).status, 2, "PowerShell writes");
+  assert.equal(sh("echo x >> .agent-team/roster.json").status, 2, "a protected file");
+  assert.equal(sh("cat docs/notes.md | grep x > src/found.txt 2>&1").status, 0, "reading is not writing; 2>&1 is not a file");
+  assert.equal(sh(`cat > src/m.sql <<'EOF'\n--> section marker\nx > docs/no.md\nEOF`).status, 0, "a heredoc body is data");
+  assert.equal(sh(`echo x > "${path.join(p.home, "scratch.txt").split(path.sep).join("/")}"`).status, 0, "outside the repository is not policed");
+  assert.equal(sh("rm -rf node_modules/.cache").status, 0, "installed output is never committed");
+  assert.equal(sh("echo $X > $OUT").status, 0, "variables cannot be judged");
+  assert.equal(hook(p, "PreToolUse", { tool_name: "Bash", tool_input: { command: "echo x > docs/a.md" }, cwd: p.dir }).status, 0, "the main session is not policed");
+  setRoster(p, { shellWritePolicy: "off" });
+  const before = shellEvents().length;
+  assert.equal(sh("echo x > docs/a.md").status, 0);
+  assert.equal(shellEvents().length, before, "off skips the parse");
 });

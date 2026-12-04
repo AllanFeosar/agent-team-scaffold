@@ -677,7 +677,8 @@ function walkFiles(dir, base) {
 // .subagent-gate-state.json on every run, the .sh gate a .subagent-gate-state/ directory on failure). That
 // is runtime state, not code: sealing it made every sealed project report its own gate as tampering
 // (a consuming project worked around this with a per-project integrityExclude). Excluded by default.
-const GATE_STATE_RE = /^\.claude\/hooks\/\.subagent-gate-state(\.json|\/.*)?$/;
+// (.json.<pid>.tmp: the PowerShell gate writes its state to a temp file and renames it into place)
+const GATE_STATE_RE = /^\.claude\/hooks\/\.subagent-gate-state(\.json(\.\d+\.tmp)?|\/.*)?$/;
 
 function protectedFiles(base, roster) {
   const out = new Set();
@@ -1132,6 +1133,10 @@ function lintProject() {
         if (fm.effort && !/^(low|medium|high|xhigh|max)$/i.test(String(fm.effort))) add("warn", `${tag}: effort "${fm.effort}" is not one of low, medium, high, xhigh, max`);
         if (/^(xhigh|max)$/i.test(String(fm.effort || ""))) add("warn", `${tag}: effort ${fm.effort} is the most expensive setting — reserve it for a single hard dispatch, not an agent's default`);
         if ((fm.tools || []).some((t) => /^(Agent|Task)$/.test(t))) add("error", `${tag}: tools includes Agent/Task — subagents cannot nest, and this voids the tools list`);
+        // Every skill in `skills:` is loaded in full into every run of the agent before it reads its brief, and every
+        // turn re-reads it. Measured live: 11 to 14 preloaded skills put 46 to 93 KB into each run's opening context.
+        const maxSkills = Number(roster.maxPreloadedSkills) || 4;
+        if ((fm.skills || []).length > maxSkills) add("warn", `${tag}: preloads ${fm.skills.length} skills (limit ${maxSkills}, roster "maxPreloadedSkills"): each is loaded in full into every run and re-read on every turn. Keep the few the agent needs on most tasks; name the rest in its playbook so it loads one with the Skill tool when a task calls for it`);
         if (allow) {
           for (const s of fm.skills || []) if (!(allow.skills || []).includes(s)) add("warn", `${tag}: skill "${s}" is not in allowlist.json`);
           for (const t of (fm.tools || []).filter((t) => /^mcp__/.test(t))) if (!(allow.mcp || []).includes(t)) add("warn", `${tag}: MCP tool "${t}" is not in allowlist.json`);
@@ -1717,9 +1722,13 @@ function playbookDigest(name, roster) {
 // tool call in 91% of its turns and ran audits of 100 turns at 150k+ tokens of context. Three lines in each subagent's
 // context are the cheapest lever there is: batch independent calls, read slices, and hand off instead of grinding on.
 // roster "economyHint": false turns it off; "turnBudget": N changes the 60 (0 drops that line).
-function economyHint(roster) {
+// "turnBudgetByModel": { "haiku": N, "sonnet": N, "opus": N, "fable": N } overrides it for the model the run is on: a
+// cheaper model's turn costs less, so it can take more of them; a stronger model's turn costs more, so it gets fewer.
+function economyHint(roster, model) {
   if (process.env.AGENT_TEAM_NO_PLAYBOOK === "1" || roster.economyHint === false) return null;
-  const budget = roster.turnBudget === undefined ? 60 : Number(roster.turnBudget);
+  const family = (String(model || "").toLowerCase().match(/haiku|sonnet|opus|fable/) || [])[0];
+  const byModel = roster.turnBudgetByModel && family ? roster.turnBudgetByModel[family] : undefined;
+  const budget = byModel !== undefined ? Number(byModel) : roster.turnBudget === undefined ? 60 : Number(roster.turnBudget);
   return [
     "## Working economy",
     "Every turn re-reads this whole conversation, so fewer, fuller turns cost less.",
@@ -1799,20 +1808,50 @@ function relToRoot(p, cwd) {
   return rel.startsWith("..") || path.isAbsolute(rel) ? null : rel;
 }
 
-function hookStatePath() {
-  return path.join(os.tmpdir(), "agent-team-hooks", crypto.createHash("sha1").update(canonicalRoot()).digest("hex") + ".json");
+// Hook state: one small file per record (a run's start, its shell-call counts, a pending dispatch model), never one
+// shared file. Several subagents run at once and every shell call of each one updates its counts, so a single
+// read-modify-write file lost updates: a hook that read before another wrote put the old content back, and a read
+// during a write saw half a file, parsed as nothing, and wiped every record. A lost start record silently skips the
+// tamper check for that run. (A PowerShell gate using the same pattern failed 168 of 1116 reads under contention in a
+// live project.) Writes go to a temp file renamed into place, so a reader sees the old record or the new one.
+function hookStateDir() {
+  return path.join(os.tmpdir(), "agent-team-hooks", crypto.createHash("sha1").update(canonicalRoot()).digest("hex"));
 }
-function readHookState() {
+const hookRecFile = (name) => path.join(hookStateDir(), String(name).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 120) + ".json");
+function readHookRec(name) {
+  for (let i = 0; i < 3; i++) {
+    try {
+      return JSON.parse(fs.readFileSync(hookRecFile(name), "utf8"));
+    } catch (e) {
+      if (e.code === "ENOENT") return null;
+      // EPERM/EBUSY: Windows denies a read for a moment while another hook renames over the file
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30 * (i + 1));
+    }
+  }
+  return null;
+}
+function writeHookRec(name, value) {
   try {
-    return JSON.parse(fs.readFileSync(hookStatePath(), "utf8"));
+    fs.mkdirSync(hookStateDir(), { recursive: true });
+    const file = hookRecFile(name);
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(value));
+    for (let i = 0; i < 5; i++) {
+      try {
+        fs.renameSync(tmp, file);
+        return;
+      } catch {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30 * (i + 1));
+      }
+    }
+    fs.rmSync(tmp, { force: true });
   } catch {
-    return {};
+    /* best effort */
   }
 }
-function writeHookState(s) {
+function deleteHookRec(name) {
   try {
-    fs.mkdirSync(path.dirname(hookStatePath()), { recursive: true });
-    fs.writeFileSync(hookStatePath(), JSON.stringify(s));
+    fs.rmSync(hookRecFile(name), { force: true });
   } catch {
     /* best effort */
   }
@@ -1823,8 +1862,9 @@ function writeHookState(s) {
 // say output_tokens=6 and the last 501. So a message is counted ONCE, at its MAXIMUM usage. (Summing every
 // line overstates; keeping the first line understates — both were tried on real transcripts.)
 // The proof block a playbook asks for at the end of a report: one "PASS — …" / "FAIL — …" line per check and an
-// UNVERIFIED list.
-const hasProofBlock = (s) => /UNVERIFIED/.test(s || "") && /\b(PASS|FAIL)\b\s*[—–-]/.test(s || "");
+// UNVERIFIED list. "PASS: …", "**PASS** — …" and a "Not verified:" list say the same thing: in a live project 21 of
+// 48 reports sent back for a missing block had one in exactly those forms, with full evidence on every line.
+const hasProofBlock = (s) => /UNVERIFIED|\bnot verified\b/i.test(s || "") && /\b(PASS|FAIL)\b\**\s*[—–:-]/.test(s || "");
 
 // A subagent can deliver its report through a hand-back tool (a tool_use named like "SubagentHandback" whose input
 // carries the text) instead of a closing text message. Then the caller gets the tool's text, and the last text
@@ -1836,21 +1876,35 @@ function handbackText(input) {
   for (const k of ["message", "report", "result", "text", "content"]) if (typeof (input || {})[k] === "string") return input[k];
   return null;
 }
-function lastHandback(file) {
-  if (!file || !fs.existsSync(file)) return null;
-  let last = null;
+// Whether a report carrying the proof block was already delivered in this run, as a closing text or a hand-back.
+// A run often speaks again after its report: a background job it started finishes and wakes it, or the coordinator
+// asks a follow-up ("reply 'no change' if nothing changed"). Its last message is then a short line, and checking only
+// that line sent valid runs back: 9 of 48 sent-back runs in a live project had already delivered a full report.
+// Every message that reaches a running subagent after its brief is a system-marked one (isMeta), so the run's
+// transcript is one task, and one delivered report covers it.
+function scanReports(file) {
+  const r = { lastHandback: null, delivered: false };
+  if (!file || !fs.existsSync(file)) return r;
   for (const line of fs.readFileSync(file, "utf8").split("\n")) {
-    if (!line.includes('"tool_use"') || !/handback/i.test(line)) continue;
+    if (!line.includes('"assistant"') || !(line.includes('"tool_use"') || line.includes('"text"'))) continue;
     let o;
     try {
       o = JSON.parse(line);
     } catch {
       continue;
     }
+    if (o.type !== "assistant") continue;
     const content = o.message && Array.isArray(o.message.content) ? o.message.content : [];
-    for (const c of content) if (c.type === "tool_use" && HANDBACK_TOOL.test(c.name || "")) last = handbackText(c.input) ?? last;
+    for (const c of content) {
+      if (c.type === "tool_use" && HANDBACK_TOOL.test(c.name || "")) {
+        const t = handbackText(c.input);
+        if (t != null) r.lastHandback = t;
+        if (hasProofBlock(t)) r.delivered = true;
+      }
+      if (c.type === "text" && hasProofBlock(c.text)) r.delivered = true;
+    }
   }
-  return last;
+  return r;
 }
 
 function summarizeTranscript(file) {
@@ -1896,11 +1950,105 @@ const policyOf = (roster, key, dflt) => {
   return ["off", "warn", "enforce"].includes(v) ? v : dflt;
 };
 
+// What a write to `rel` by `agent` breaks, in the order the checks apply, each with the policy the roster sets for it.
+// One list for the Write/Edit tools and for shell writes, so the two cannot drift. A protected file stops the list.
+function writeVerdicts(agent, roster, rel) {
+  const out = [];
+  const isProtected = protectedFiles(ROOT, roster).includes(rel) || PROTECTED_DIRS.some((d) => rel.startsWith(d + "/")) || /^\.agent-team\/tentacles\/[^/]+\/(PLAYBOOK|CONTEXT)\.md$/.test(rel) || rel === ".agent-team/integrity.json";
+  const excluded = GATE_STATE_RE.test(rel) || (roster.integrityExclude || []).includes(rel);
+  if (isProtected && !excluded) {
+    return [{ event: "protected_write", policy: policyOf(roster, "protectedPolicy", "enforce"), message: `${rel} is protected (gate config, hooks, agent definitions and playbooks are sealed). Do not edit it; describe the change you want in your final report and a person will apply and re-seal it.` }];
+  }
+  if (ledgerForbidden(agent, roster, rel)) {
+    out.push({ event: "ownership_violation", policy: policyOf(roster, "ownershipPolicy", "enforce"), message: `${rel} may only be changed by the security agent (${roster.securityAgent}): the security gate trusts it, so an agent must not write its own approval. Report what needs auditing instead.` });
+  }
+  if (roster.ownershipGuard !== false && agent.ownershipGuard !== false && (agent.ownership || []).length) {
+    const allowed = [...agent.ownership, ...(roster.sharedPaths || []), ".claude/contracts/**", "node_modules/**", "**/node_modules/**", ...RUNTIME_PATHS].map(globToRegex);
+    if (!allowed.some((re) => re.test(rel)) && !GATE_STATE_RE.test(rel)) {
+      out.push({ event: "ownership_violation", policy: policyOf(roster, "ownershipPolicy", "enforce"), message: `${rel} is outside ${agent.name}'s ownership (${agent.ownership.slice(0, 6).join(", ")}${agent.ownership.length > 6 ? ", …" : ""}). Do not change it. If the task needs it, stop and report "NEEDS <agent-name>: <what's needed>" in your final message.` });
+    }
+  }
+  return out;
+}
+
+// The files a shell command writes, for the common forms: `>`/`>>` redirects, tee, rm, touch, mkdir, rmdir, cp/mv/ln/
+// install (the destination), `sed -i`, truncate, and PowerShell Set-Content, Add-Content, Out-File, New-Item,
+// Remove-Item, Copy-Item and Move-Item. Each target carries the directory a `cd`/`pushd`/Set-Location earlier in the
+// same command moved to, so `cd src && touch x` is judged as src/x. Heredoc bodies are data and are dropped first (a
+// line like `--> marker` inside one is not a redirect). Variables and devices are skipped.
+function shellWriteTargets(command) {
+  const text = String(command || "").replace(/<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, "$3");
+  const words = [];
+  const re = /'([^']*)'|"((?:[^"\\]|\\.)*)"|(\d*>&\d+)|(\d*>>?|&>>?)|(\|\||&&|[|;&]|\n)|([^\s'"|;&>]+)/g;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m[1] !== undefined) words.push(m[1]);
+    else if (m[2] !== undefined) words.push(m[2]);
+    else if (m[3] !== undefined) continue; // 2>&1: a descriptor, not a file
+    else if (m[4] !== undefined) words.push({ redirect: true });
+    else if (m[5] !== undefined) words.push({ sep: true });
+    else words.push(m[6]);
+  }
+  const cmds = [[]];
+  for (const w of words) {
+    if (w && w.sep) cmds.push([]);
+    else cmds[cmds.length - 1].push(w);
+  }
+  const found = [];
+  let dir = null;
+  for (const seg of cmds) {
+    const c = [];
+    for (let i = 0; i < seg.length; i++) {
+      if (seg[i] && seg[i].redirect) {
+        if (typeof seg[i + 1] === "string") found.push({ target: seg[i + 1], dir });
+        i++;
+      } else if (typeof seg[i] === "string") c.push(seg[i]);
+    }
+    if (!c.length) continue;
+    const name = c[0].replace(/^.*[\\/]/, "").toLowerCase();
+    const args = c.slice(1).filter((a) => !a.startsWith("-"));
+    const add = (t) => t && found.push({ target: t, dir });
+    if (/^(cd|pushd|set-location|sl|chdir)$/.test(name)) {
+      if (args[0] && !args[0].startsWith("$")) dir = dir && !/^([a-zA-Z]:)?[\\/]/.test(args[0]) ? `${dir}/${args[0]}` : args[0];
+    } else if (/^(tee|rm|touch|mkdir|rmdir|truncate)$/.test(name)) args.forEach(add);
+    else if (/^(cp|mv|ln|install)$/.test(name) && args.length >= 2) add(args[args.length - 1]);
+    else if (name === "sed" && c.some((a) => /^-i/.test(a) || a === "--in-place")) add(args[args.length - 1]);
+    else if (/^(set-content|add-content|out-file|new-item|remove-item|copy-item|move-item|sc|ac|ni|ri|del|erase|cpi|mi)$/.test(name)) {
+      let named = false;
+      for (let i = 1; i < c.length - 1; i++) {
+        const a = c[i].toLowerCase();
+        if (a === "-destination" || (!/^(copy-item|move-item|cpi|mi)$/.test(name) && ["-path", "-literalpath", "-filepath"].includes(a))) {
+          add(c[i + 1]);
+          named = true;
+        }
+      }
+      if (!named && args.length) add(/^(copy-item|move-item|cpi|mi)$/.test(name) ? (args.length >= 2 ? args[args.length - 1] : null) : args[0]);
+    }
+  }
+  return found.filter(({ target }) => typeof target === "string" && target && !/^[$&]/.test(target) && !/^(\/dev\/|nul$|\$null$)/i.test(target));
+}
+// Backslashes to slashes, and a Git Bash drive path (/c/...) to C:/... on Windows.
+function normaliseShellPath(p) {
+  let s = String(p).replace(/\\/g, "/");
+  const d = process.platform === "win32" && s.match(/^\/([a-zA-Z])\//);
+  if (d) s = `${d[1].toUpperCase()}:/${s.slice(3)}`;
+  return s;
+}
+
 const WRITE_TOOLS = /^(Write|Edit|MultiEdit|NotebookEdit)$/;
 const SHELL_TOOLS = /^(Bash|PowerShell)$/;
 // A command with its digits blurred ("tail -c 120 out.3" and "tail -c 300 out.4" are the same poll), for spotting a loop.
+// The WHOLE command, hashed: it was cut at 160 characters, and commands that open with a long `cd "<path>" &&` or a
+// path assignment share their first 160 characters while doing different things, so ordinary work was refused as a
+// loop (seen live, logged with the verb "cd" and "s=").
 function loopSignature(cmd) {
-  return String(cmd || "").replace(/\s+/g, " ").trim().toLowerCase().replace(/\d+/g, "#").slice(0, 160);
+  const s = String(cmd || "").replace(/\s+/g, " ").trim().toLowerCase().replace(/\d+/g, "#");
+  return s.length <= 160 ? s : s.slice(0, 120) + "#" + crypto.createHash("sha1").update(s).digest("hex").slice(0, 16);
+}
+// The command's verb for the log: the first word after any leading `cd <dir> &&` and `name=value;` steps.
+function loopVerb(cmd) {
+  const s = String(cmd || "").trim().replace(/^(?:(?:cd|pushd|set-location)\s+("[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*|[A-Za-z_]\w*=("[^"]*"|'[^']*'|\S*)\s*(?:&&|;)\s*)+/i, "");
+  return (s.split(/\s+/)[0] || "").replace(/\d+/g, "#").slice(0, 40);
 }
 
 // fs.readFileSync(0) throws EOF on a Windows pipe from some shells (found by piping a payload in from Git Bash,
@@ -1931,11 +2079,13 @@ async function runHook(event) {
   if (event === "SubagentStart") {
     if (!agent) return 0;
     const head = gitHead(ROOT);
-    const st = readHookState();
     const tamperBase = head && roster.testTamperGuard !== false && policyOf(roster, "tamperPolicy", "warn") !== "off" ? testChangeStats(ROOT, head, roster) : null;
-    st[payload.agent_id || type] = { agent: agent.name, head, at: Date.now(), tamperBase };
-    writeHookState(st);
-    const digest = [playbookDigest(agent.name, roster), economyHint(roster)].filter(Boolean).join("\n\n");
+    writeHookRec("run-" + (payload.agent_id || type), { agent: agent.name, head, at: Date.now(), tamperBase });
+    // The model this run is on: the one its dispatch asked for (recorded at PreToolUse), else the agent's declared one.
+    const pending = readHookRec("model-" + agent.name);
+    if (pending) deleteHookRec("model-" + agent.name);
+    const model = (pending && Date.now() - pending.at < 120000 && pending.model) || declaredModelFor(agent.name, roster);
+    const digest = [playbookDigest(agent.name, roster), economyHint(roster, model)].filter(Boolean).join("\n\n");
     logEvent("subagent_start", { agent: agent.name, agentId: payload.agent_id, playbookBytes: digest ? digest.length : 0 });
     if (digest) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SubagentStart", additionalContext: digest } }));
     return 0;
@@ -1952,7 +2102,9 @@ async function runHook(event) {
       const justified = /\[escalate:\s*[^\]]+\]/i.test(String(input.prompt || ""));
       const policy = policyOf(roster, "modelPolicy", "warn");
       logEvent("dispatch_request", { subagent: t, declared, requested, up, justified, background: Boolean(input.run_in_background) });
-      if (up && !justified && policy === "enforce" && roster.agents.some((a) => a.name === t)) {
+      const refused = up && !justified && policy === "enforce" && roster.agents.some((a) => a.name === t);
+      if (requested && !refused && roster.turnBudgetByModel) writeHookRec("model-" + t, { model: requested, at: Date.now() });
+      if (refused) {
         return block(`Model override refused: ${t} is declared as "${declared}" but this dispatch asks for "${requested}". Re-dispatch without the model parameter (the agent's own model is the default). If a stronger model is genuinely needed, add "[escalate: <reason>]" to the task prompt (for example after a failed check) and say why.`);
       }
       return 0;
@@ -1962,22 +2114,36 @@ async function runHook(event) {
     // loopThreshold times (default 15) in one subagent run is refused (loopPolicy "enforce", the default; "warn" only logs)
     // with the way out. shellCallCap (opt-in) ends a run that makes that many shell calls at all.
     if (SHELL_TOOLS.test(tool) && agent) {
+      // Writes made through the shell, judged by the same rules as Write/Edit. Measured live: an agent wrote another
+      // agent's files through the shell, which the Write/Edit guard never sees; a project built its own hook for it.
+      // A command parser is a guard rail, not a sandbox (it cannot see writes inside a script or `node -e`), so the
+      // default is "warn": the event lands in usage's ownership friction. "enforce" refuses; "off" skips the parse.
+      const spol = policyOf(roster, "shellWritePolicy", "warn");
+      if (spol !== "off") {
+        for (const { target, dir } of shellWriteTargets(input.command)) {
+          const base = payload.cwd || ROOT;
+          const rel = relToRoot(normaliseShellPath(target), dir ? path.resolve(base, normaliseShellPath(dir)) : base);
+          if (!rel) continue;
+          const v = writeVerdicts(agent, roster, rel)[0];
+          if (!v) continue;
+          logEvent(v.event, { agent: agent.name, file: rel, policy: spol, via: "shell" });
+          if (spol === "enforce") return block(v.message.replace(/^(\S+) /, "$1 (written by this shell command) "));
+        }
+      }
       const pol = policyOf(roster, "loopPolicy", "enforce");
       const cap = Number(roster.shellCallCap) || 0;
       if (pol === "off" && !cap) return 0;
-      const key = payload.agent_id || type;
-      const st = readHookState();
-      const loops = (st.__loops ||= {});
-      const rec = (loops[key] ||= { calls: 0, sigs: {} });
+      const key = "loops-" + (payload.agent_id || type);
+      const rec = readHookRec(key) || { calls: 0, sigs: {} };
       rec.calls++;
       const sig = loopSignature(input.command);
       rec.sigs[sig] = (rec.sigs[sig] || 0) + 1;
       if (Object.keys(rec.sigs).length > 80) for (const k of Object.keys(rec.sigs)) if (rec.sigs[k] < 2 && k !== sig) delete rec.sigs[k];
-      writeHookState(st);
+      writeHookRec(key, rec);
       const threshold = Math.max(3, Number(roster.loopThreshold) || 15);
       const n = rec.sigs[sig];
       if (pol !== "off" && n >= threshold) {
-        if (n === threshold) logEvent("loop_detected", { agent: agent.name, agentId: payload.agent_id, count: n, verb: sig.split(" ")[0], policy: pol });
+        if (n === threshold) logEvent("loop_detected", { agent: agent.name, agentId: payload.agent_id, count: n, verb: loopVerb(input.command), policy: pol });
         if (pol === "enforce") return block("You have run this same command " + n + " times in this run. If you are waiting for a background job, stop polling its output file: each check is a full turn that re-reads the whole conversation. Run the job in the foreground with a long timeout (split it if it needs over 10 minutes), or wait once with a single blocking command; if it is still not finished, stop and report what is pending. If the repetition is intended, change the command.");
       }
       if (cap && rec.calls >= cap) {
@@ -1989,27 +2155,10 @@ async function runHook(event) {
     if (WRITE_TOOLS.test(tool) && agent) {
       const rel = relToRoot(input.file_path || input.notebook_path || input.path, payload.cwd);
       if (!rel) return 0;
-      const protectedList = protectedFiles(ROOT, roster);
-      const isProtected = protectedList.includes(rel) || PROTECTED_DIRS.some((d) => rel.startsWith(d + "/")) || /^\.agent-team\/tentacles\/[^/]+\/(PLAYBOOK|CONTEXT)\.md$/.test(rel) || rel === ".agent-team/integrity.json";
-      const excluded = GATE_STATE_RE.test(rel) || (roster.integrityExclude || []).includes(rel);
-      if (isProtected && !excluded) {
-        const pol = policyOf(roster, "protectedPolicy", "enforce");
-        logEvent("protected_write", { agent: agent.name, file: rel, policy: pol });
-        if (pol === "enforce") return block(`${rel} is protected (gate config, hooks, agent definitions and playbooks are sealed). Do not edit it; describe the change you want in your final report and a person will apply and re-seal it.`);
-        return 0;
-      }
-      if (ledgerForbidden(agent, roster, rel)) {
-        const pol = policyOf(roster, "ownershipPolicy", "enforce");
-        logEvent("ownership_violation", { agent: agent.name, file: rel, policy: pol });
-        if (pol === "enforce") return block(`${rel} may only be changed by the security agent (${roster.securityAgent}): the security gate trusts it, so an agent must not write its own approval. Report what needs auditing instead.`);
-      }
-      if (roster.ownershipGuard !== false && agent.ownershipGuard !== false && (agent.ownership || []).length) {
-        const allowed = [...agent.ownership, ...(roster.sharedPaths || []), ".claude/contracts/**", ...RUNTIME_PATHS].map(globToRegex);
-        if (!allowed.some((re) => re.test(rel))) {
-          const pol = policyOf(roster, "ownershipPolicy", "enforce");
-          logEvent("ownership_violation", { agent: agent.name, file: rel, policy: pol });
-          if (pol === "enforce") return block(`${rel} is outside ${agent.name}'s ownership (${agent.ownership.slice(0, 6).join(", ")}${agent.ownership.length > 6 ? ", …" : ""}). Do not change it. If the task needs it, stop and report "NEEDS <agent-name>: <what's needed>" in your final message.`);
-        }
+      for (const v of writeVerdicts(agent, roster, rel)) {
+        logEvent(v.event, { agent: agent.name, file: rel, policy: v.policy });
+        if (v.policy === "enforce") return block(v.message);
+        if (v.event === "protected_write") return 0;
       }
     }
     return 0;
@@ -2021,24 +2170,18 @@ async function runHook(event) {
     // A stop with no agent type and no turns in its transcript carries nothing: in a live run 259 of these (no matching
     // start) were logged, each read as a run of zero cost, which inflated run counts and shrank per-run averages.
     if (type || sum.turns) logEvent("subagent_stop", { agent: type || "(unknown)", agentId: payload.agent_id, turns: sum.turns, outTokens: sum.out, inTokens: sum.input, cacheRead: sum.cacheRead, cacheCreate: sum.cacheCreate, models: sum.models, ms });
-    {
-      const st0 = readHookState();
-      const lk = payload.agent_id || type;
-      if (st0.__loops && st0.__loops[lk]) {
-        delete st0.__loops[lk];
-        writeHookState(st0);
-      }
-    }
+    deleteHookRec("loops-" + (payload.agent_id || type));
     if (!agent) return 0;
 
     // 1. the playbook's report format
     const pbPath = path.join(TEAM_DIR, "tentacles", agent.name, "PLAYBOOK.md");
     const reportPolicy = policyOf(roster, "reportPolicy", "enforce");
     if (reportPolicy !== "off" && fs.existsSync(pbPath) && /^## Definition of done/m.test(fs.readFileSync(pbPath, "utf8")) && process.env.AGENT_TEAM_NO_PLAYBOOK !== "1") {
-      // the report is the last hand-back if the agent used one, else the last text; either carrying the block will do
-      const ok = hasProofBlock(String(payload.last_assistant_message || "")) || hasProofBlock(lastHandback(payload.agent_transcript_path));
+      // the report is the last hand-back if the agent used one, else the last text; either carrying the block will do,
+      // and so will a report with the block that this run already delivered before it spoke again (see scanReports)
+      const ok = hasProofBlock(String(payload.last_assistant_message || "")) || scanReports(payload.agent_transcript_path).delivered;
       if (!ok) {
-        logEvent("report_missing", { agent: agent.name, policy: reportPolicy, retry: Boolean(payload.stop_hook_active) });
+        logEvent("report_missing", { agent: agent.name, agentId: payload.agent_id, policy: reportPolicy, retry: Boolean(payload.stop_hook_active) });
         if (reportPolicy === "enforce" && !payload.stop_hook_active) {
           return block('Your final report is missing the playbook\'s proof block. Re-send your report ending with one line per Definition-of-done check, "PASS — <check> — evidence: <what you observed>" or "FAIL — <check> — evidence: <...>", then an "UNVERIFIED" list (or "UNVERIFIED: none"). Do not claim a check passed that you did not run.');
         }
@@ -2049,16 +2192,15 @@ async function runHook(event) {
     //    attribute another agent's change to this one, so this defaults to warn
     const tpol = policyOf(roster, "tamperPolicy", "warn");
     if (tpol !== "off") {
-      const st = readHookState();
-      const rec = st[payload.agent_id || type];
+      const runKey = "run-" + (payload.agent_id || type);
+      const rec = readHookRec(runKey);
       if (rec && rec.head) {
         const problems = checkTestTamper(ROOT, rec.head, roster, "", rec.tamperBase || null);
         if (problems.length) {
-          logEvent("tamper_suspected", { agent: agent.name, problems, policy: tpol });
+          logEvent("tamper_suspected", { agent: agent.name, agentId: payload.agent_id, problems, policy: tpol });
           if (tpol === "enforce" && !payload.stop_hook_active) return block(`Checks appear to have been weakened: ${problems.join("; ")}. Restore them and fix the code instead.`);
         }
-        delete st[payload.agent_id || type];
-        writeHookState(st);
+        deleteHookRec(runKey);
       }
     }
     return 0;
@@ -2140,8 +2282,14 @@ function scanTranscript(file) {
       byId.set(m.id || o.uuid, cur);
     }
     for (const c of Array.isArray(m.content) ? m.content : []) {
-      if (c.type === "text" && c.text) r.lastText = c.text;
-      if (c.type === "tool_use" && HANDBACK_TOOL.test(c.name || "")) r.lastHandback = handbackText(c.input) ?? r.lastHandback;
+      if (c.type === "text" && c.text) {
+        r.lastText = c.text;
+        if (hasProofBlock(c.text)) r.reportDelivered = true;
+      }
+      if (c.type === "tool_use" && HANDBACK_TOOL.test(c.name || "")) {
+        r.lastHandback = handbackText(c.input) ?? r.lastHandback;
+        if (hasProofBlock(handbackText(c.input))) r.reportDelivered = true;
+      }
       if (c.type === "tool_use") {
         const turn = byId.get(m.id || o.uuid);
         if (turn && !turn.calls.has(c.id) && SHELL_TOOLS.test(c.name || "")) {
@@ -2293,6 +2441,11 @@ function usageReport(opts) {
       const inWindow = s.msgs.filter((m) => !since || (m.t != null && m.t >= since));
       mainOut.out += inWindow.reduce((a, m) => a + m.out, 0);
       mainOut.turns += inWindow.length;
+      if (inWindow.length) mainOut.sessions = (mainOut.sessions || 0) + 1;
+      for (const m of inWindow) {
+        (mainOut.msgs ||= []).push(m);
+        mainOut.peakContext = Math.max(mainOut.peakContext || 0, m.input + m.cacheRead + m.cacheCreate);
+      }
       for (const d of s.dispatches) dispatchById.set(d.id, d);
       continue;
     }
@@ -2323,7 +2476,7 @@ function usageReport(opts) {
       ms: s.activeMs,
       segments: s.segments,
       playbookRead: s.playbookRead,
-      reportBlock: hasProofBlock(s.lastText) || hasProofBlock(s.lastHandback),
+      reportBlock: hasProofBlock(s.lastText) || hasProofBlock(s.lastHandback) || Boolean(s.reportDelivered),
       gateOpen: s.gateOpen,
       escalated: /\[escalate:\s*[^\]]+\]/i.test((dispatchById.get(meta.toolUseId) || {}).prompt || ""),
       // null when the dispatch prompt is not in the transcripts (an older log): unknown, not "not a re-audit"
@@ -2559,7 +2712,20 @@ function usageReport(opts) {
   }
   const byAgentRows = Object.entries(unitsByAgent).sort((a, b) => b[1] - a[1]).map(([agent, units]) => ({ agent, units: Math.round(units), share: totalUnits ? Math.round((100 * units) / totalUnits) : 0 }));
   const verifyShare = roster.securityAgent && totalUnits ? Math.round((100 * (unitsByAgent[roster.securityAgent] || 0)) / totalUnits) : 0;
+  // The orchestrating session itself. It runs on the top tier, reads everything every subagent reports, and every turn
+  // re-reads all of it: in a live project one session ran 10 days and 1,041 turns, its context reached 880k tokens, and
+  // it cost about as much as all 141 subagent runs it dispatched. STATUS.md and the handoff files are built to carry a
+  // project across sessions, so a fresh session is the cheap lever.
+  const mainMsgs = mainOut.msgs || [];
+  const mainUnits = mainMsgs.reduce((a, m) => a + (mult[famOf(m.model)] ?? 1) * (m.input * tw.input + m.cacheCreate * tw.cacheWrite + m.cacheRead * tw.cacheRead + m.out * tw.output), 0);
+  const mainSharePct = mainUnits + totalUnits ? Math.round((100 * mainUnits) / (mainUnits + totalUnits)) : 0;
+  const ctxLimit = Number(roster.orchestratorContextLimit) || 300000;
+  if (mainMsgs.length >= 20 && (mainSharePct >= 35 || (mainOut.peakContext || 0) >= ctxLimit)) {
+    const avgCtx = Math.round(mainMsgs.reduce((a, m) => a + m.input + m.cacheRead + m.cacheCreate, 0) / mainMsgs.length);
+    flags.push(`the orchestrating session is ${mainSharePct}% of the cost (${mainOut.turns} turns, context averaging ~${Math.round(avgCtx / 1000)}k and peaking at ~${Math.round((mainOut.peakContext || 0) / 1000)}k): every one of its turns re-reads everything the subagents reported back. Start a fresh session at a clean point (after a commit, with STATUS.md current) once its context passes ~${Math.round(ctxLimit / 1000)}k (roster "orchestratorContextLimit"), and ask subagents for short reports that point at their handoff file rather than repeat it`);
+  }
   const cost = {
+    orchestrator: { units: Math.round(mainUnits), sharePct: mainSharePct, peakContext: mainOut.peakContext || 0, sessions: mainOut.sessions || 0 },
     assumed: true,
     units: Math.round(totalUnits),
     commits,
@@ -2594,6 +2760,7 @@ function usageReport(opts) {
     }
     routing.escalationRatePct = routing.dispatches ? Math.round((100 * routing.escalated) / routing.dispatches) : 0;
   }
+  delete mainOut.msgs;
   return { dir, days: opts.days || null, mainOut, totalRuns, totalOut, byModel, per: rows, flags, concurrency, limits, ownership: friction, context, cost, routing, gate };
 }
 
@@ -2618,6 +2785,7 @@ function printUsage(rep) {
   if (rep.cost && rep.cost.units) {
     const C = rep.cost;
     console.log(`cost: ${M(C.units)} units (assumed price weights, roster costWeights)${C.perCommit ? `, ${M(C.perCommit)} per commit (${C.commits} commits)` : ""}, p90 run ${M(C.p90Run)}; by model ${Object.entries(C.byModelPct).map(([k, v]) => `${k} ${v}%`).join(" ")}${C.verificationShare ? `; verification ${C.verificationShare}%` : ""}`);
+    if (C.orchestrator && C.orchestrator.units) console.log(`orchestrating session(s): ${M(C.orchestrator.units)} units more, ${C.orchestrator.sharePct}% of the total with them; peak context ~${Math.round(C.orchestrator.peakContext / 1000)}k`);
   }
   if (rep.routing && rep.routing.dispatches) {
     const R = rep.routing;

@@ -3,6 +3,57 @@
 Generated projects record the version they were scaffolded from in `.agent-team/scaffold-version`, so a
 retrofit (SKILL.md step 8) knows which template generation it is diffing against.
 
+## 1.10.0 — 2026-12-04
+
+Found by measuring two live projects on 1.9.1 (about 650 subagent runs and 2,300 logged events) and reading the
+transcripts behind every refusal: which were real misses and which the gate got wrong. Two local patches those projects
+had made to their own copies are taken in.
+
+### Fixed
+- **Most reports sent back for a missing proof block had one.** Of 48 send-backs whose transcripts survive, 21 were
+  reports written as `- PASS: <check>` (a colon, not a dash), and 9 came from runs that had already delivered a full
+  report and then spoke again: a background job finished and woke the run, or the coordinator asked a follow-up ("reply
+  'no change'"), and the hook judged only that last line. In one case the coordinator's report was lost and the
+  follow-up was refused too. The check now accepts `PASS:`/`FAIL:`, `**PASS** —` and a `Not verified` list, and passes a
+  run whose transcript already holds a delivered report (text or hand-back). Measured on the same runs, report
+  compliance in `usage` goes from 60–82% to 88–100%: the agents were mostly complying.
+- **Hook state was one shared file, and parallel runs lost each other's updates.** Every shell call of every running
+  subagent rewrote it, so a hook that read before another wrote put the old content back, and a read during a write
+  wiped every record. A lost start record silently skips that run's tamper check. Each record is now its own file
+  (`run-<id>`, `loops-<id>`, `model-<agent>`), written to a temp file and renamed into place. A new test runs six
+  agents' hooks in parallel; it fails on 1.9.1.
+- **The loop-breaker refused ordinary work.** It compared the first 160 characters of a command, and commands opening
+  with a long `cd "<path>" &&` or a path assignment share those while doing different things. The whole command is now
+  compared (hashed past 160 characters), and the logged verb skips leading `cd`/assignment steps.
+- **SubagentStop gate (PowerShell): concurrent stops broke its state file** (taken from a project's local fix: 168 of
+  1,116 reads failed under contention there). Reads retry briefly and anything but an object is a fresh state; writes go
+  through a temp file and a rename. The seal ignores the `.subagent-gate-state.json.<pid>.tmp` file.
+- **SubagentStop gate (both): a run was sent back for another run's failure.** Several agents share one working tree,
+  so a read-only audit or council advisor stopping after someone else's failing change was told to fix it, and its
+  real answer was lost (taken from the same project's local fix, tightened). The gate now fingerprints the uncommitted
+  tree (runtime files left out); a run whose stop finds the tree exactly as the last check left it goes through when
+  that check passed or was for a different run. The run that failed it is still sent back: stopping again without a
+  change does not get past the gate. The sh gate reads the agent id without `jq`.
+- `report_missing` and `tamper_suspected` events now carry the `agentId`, so a refusal can be matched to its run.
+
+### Added
+- **Shell writes are judged by the ownership rules** (`shellWritePolicy`, default `warn`). The Write/Edit guard never saw
+  a file written through the shell, and an agent did write another agent's files that way; a project built its own hook
+  for it. The PreToolUse hook now reads the write targets of common shell forms (redirects, `tee`, `cp`/`mv`/`ln`, `rm`,
+  `touch`, `mkdir`, `sed -i`, `truncate`, PowerShell `Set-Content`, `Out-File`, `New-Item`, `Copy-Item` and the like),
+  follows a `cd` earlier in the same command, drops heredoc bodies, and skips variables and paths outside the
+  repository. A hit is logged as `ownership_violation` or `protected_write` with `via: "shell"`; `enforce` refuses it.
+  Write/Edit and shell writes now share one rule list, so they cannot drift; both treat `node_modules/` as installed
+  output that any agent may change.
+- **`usage` reports the orchestrating session's own cost.** It was shown only as output tokens. In both projects it was
+  46% of the whole cost (one session ran 10 days and 1,041 turns, its context peaking at 880k tokens), more than any
+  agent. `cost.orchestrator` gives its units, share and peak context, and a flag says to start a fresh session past
+  `orchestratorContextLimit` (default 300k). The AGENTS.md template gets the matching rule.
+- **`turnBudgetByModel`** in roster.json (taken from a project's local patch): the working-economy note's turn budget
+  per model, for the model the dispatch asked for, else the agent's declared one.
+- **`lint` warns when an agent preloads more than `maxPreloadedSkills` skills** (default 4). Each one in `skills:` is
+  loaded in full into every run: measured, 11 to 25 preloaded skills put 46 to 93 KB into a run's opening context.
+
 ## 1.9.1 — 2026-11-26
 
 Found measuring a real project's whole run history (about 300 subagent runs over five weeks) against its git log

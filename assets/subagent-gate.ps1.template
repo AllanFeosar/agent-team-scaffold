@@ -26,9 +26,19 @@ $ErrorActionPreference = 'Continue'
 $GateStatePath = Join-Path $PSScriptRoot '.subagent-gate-state.json'
 $GateFailBudget = 3
 
+# Several subagents can stop at once, so one gate may read this file while another rewrites it. A half-written
+# read makes ConvertFrom-Json return $null without throwing, which lost the failure counts; and on Windows a read
+# is denied for a moment while another gate renames over the file (measured in a live project: 168 of 1116 reads
+# under contention). So a read is retried briefly, anything that is not an object is a fresh state (which only
+# makes the gate stricter), and a write goes to a temp file renamed into place.
 function Get-GateState {
-    if (Test-Path $GateStatePath) {
-        try { return (Get-Content $GateStatePath -Raw | ConvertFrom-Json) } catch { return New-Object PSObject }
+    for ($try = 1; $try -le 5; $try++) {
+        if (-not (Test-Path $GateStatePath)) { return New-Object PSObject }
+        try {
+            $s = Get-Content $GateStatePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($s -is [System.Management.Automation.PSCustomObject]) { return $s }
+        } catch { }
+        Start-Sleep -Milliseconds (40 * $try)
     }
     return New-Object PSObject
 }
@@ -45,7 +55,40 @@ function Set-GateCount($state, [string]$check, [int]$value) {
 }
 
 function Save-GateState($state) {
-    try { $state | ConvertTo-Json | Set-Content $GateStatePath } catch { } # best-effort; never block on state-file I/O
+    # Best-effort: never block on state-file I/O. -ErrorAction Stop matters: this script runs with
+    # ErrorActionPreference Continue, so without it a failed write never reaches the catch.
+    $tmp = "$GateStatePath.$PID.tmp"
+    try {
+        $state | ConvertTo-Json | Set-Content -Path $tmp -Encoding utf8 -ErrorAction Stop
+        for ($try = 1; $try -le 5; $try++) {
+            try { Move-Item -Path $tmp -Destination $GateStatePath -Force -ErrorAction Stop; return }
+            catch { Start-Sleep -Milliseconds (40 * $try) }
+        }
+    } catch { }
+    Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
+}
+
+# Tree fingerprint: a hash of every uncommitted change (the tracked diff plus each untracked file's content),
+# leaving out the gate's own state and the orchestrator's runtime files, which change on every hook call.
+# Several agents share one working tree, so this gate sees every uncommitted change, not just the stopping
+# agent's. Without the fingerprint, a read-only run (an audit, a council advisor) that stopped after another
+# agent's failing change was sent back to fix work that was not its own, and its real answer was lost.
+$script:GateExclude = @(':!.claude/hooks/.subagent-gate-state*', ':!.claude/worktrees', ':!.agent-team/events.jsonl', ':!.agent-team/stamps.json', ':!.agent-team/STOP', ':!.agent-team/integrity.json', ':!.agent-team/worktrees', ':!.agent-team/evals/results-*')
+function Get-TreeFingerprint {
+    $diff = (& git diff HEAD --no-color --no-ext-diff -- . $script:GateExclude 2>$null) -join "`n"
+    $untracked = @(& git ls-files --others --exclude-standard -- . $script:GateExclude 2>$null) | Where-Object { $_ }
+    $hashes = ($untracked | ForEach-Object { "$_ " + (& git hash-object -- "$_" 2>$null) }) -join "`n"
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($diff + "`n--untracked--`n" + $hashes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    return ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '')
+}
+
+# Records what the tree looked like when a check last ran, the verdict, and which run it was for.
+function Set-TreeVerdict($state, [string]$verdict) {
+    foreach ($kv in @(@('__tree', $script:TreeFingerprint), @('__treeVerdict', $verdict), @('__treeAgent', $script:AgentId))) {
+        if ($state.PSObject.Properties[$kv[0]]) { $state.($kv[0]) = $kv[1] }
+        else { $state | Add-Member -MemberType NoteProperty -Name $kv[0] -Value $kv[1] -Force }
+    }
 }
 
 function Fail-Open([string]$msg) {
@@ -64,6 +107,7 @@ function Fail-Gate([string]$check, [string]$output) {
         exit 0
     }
     Set-GateCount $state $check $count
+    Set-TreeVerdict $state 'fail'
     Save-GateState $state
 
     # Trim to the last 60 lines so the subagent gets the errors, not a wall of text
@@ -78,6 +122,29 @@ function Fail-Gate([string]$check, [string]$output) {
 $porcelain = cmd /c "git status --porcelain 2>nul"
 if ($LASTEXITCODE -ne 0) { Fail-Open "git status failed" }
 if (-not $porcelain) { exit 0 }
+
+# Which run is stopping (the hook's stdin payload; empty when run by hand).
+$script:AgentId = ''
+try {
+    if ([Console]::IsInputRedirected) {
+        $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
+        if ($payload.agent_id) { $script:AgentId = [string]$payload.agent_id }
+    }
+} catch { }
+
+# The tree is exactly as the last check left it, so this run changed nothing that check could attribute to it:
+# let it through when that check passed, or when it was made for a DIFFERENT run (this one is read-only or
+# finished alongside the one that failed). The run that failed it is still sent back: stopping again without
+# changing anything does not get a failure past the gate.
+$script:TreeFingerprint = Get-TreeFingerprint
+$prior = Get-GateState
+if ($prior.PSObject.Properties['__tree'] -and $prior.__tree -eq $script:TreeFingerprint) {
+    $priorAgent = if ($prior.PSObject.Properties['__treeAgent']) { [string]$prior.__treeAgent } else { '' }
+    if ($prior.__treeVerdict -eq 'pass' -or ($script:AgentId -and $priorAgent -and $priorAgent -ne $script:AgentId)) {
+        Write-Output "subagent-gate: no change to the working tree since the last check ($($prior.__treeVerdict)), so this run changed nothing that check could attribute to it; letting the result through"
+        exit 0
+    }
+}
 
 # Tamper check: has the gate's own config (roster.json, hooks, agent files, playbooks) changed since a
 # person sealed it? A subagent that can edit its own check can make any check pass. Skipped (fail open)
@@ -125,6 +192,8 @@ if ($<layer2>Changed) {
 # Reached here without any Fail-Gate call — every matched layer's check
 # passed clean this run. Clear all accumulated failure counts rather than
 # let a stale count from an already-resolved issue silently count toward a
-# future, unrelated circuit-breaker trip.
-if (Test-Path $GateStatePath) { Remove-Item $GateStatePath -Force -ErrorAction SilentlyContinue }
+# future, unrelated circuit-breaker trip; keep only the tree's pass verdict.
+$passState = New-Object PSObject
+Set-TreeVerdict $passState 'pass'
+Save-GateState $passState
 exit 0
