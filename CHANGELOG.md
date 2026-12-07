@@ -3,6 +3,44 @@
 Generated projects record the version they were scaffolded from in `.agent-team/scaffold-version`, so a
 retrofit (SKILL.md step 8) knows which template generation it is diffing against.
 
+## 1.11.0 — 2026-12-07
+
+Measured against a three-layer way of working with coding agents: a **spec** that carries the user's real goal, a
+**verifier** that checks the output against criteria set up front, and an **environment** whose hard rules live in
+hooks rather than in instructions an agent can ignore. The scaffold had most of each layer; these close the gaps.
+
+### Added
+- **`orchestrator.mjs audit [--all] [--json]`.** The setup as a whole, ranked: the top 5 gaps across the instruction
+  files, specs, playbooks and contracts, skills and guardrails, each with the file, the problem and the exact fix; then
+  every risky action in AGENTS.md's always / ask first / never table with what enforces it (`hook`, `LOGS ONLY` when the
+  named policy is not `enforce`, `NO HOOK`, or a stated reason). Exits 1 when a high-severity gap is open.
+- **AGENTS.md template: an always / ask first / never table**, sorted by what a mistake costs. Every ask-first and never
+  row names the hook that enforces it, or says `none` and why. A line in an instructions file is a request; a hook is a
+  rule the agent cannot get past. The generic rows come filled in (ownership, protected files, the security gate, the
+  tamper check, the model policy); the project adds its own.
+- **AGENTS.md template: a verification plan for every multi-step dispatch:** checks precise enough to fail, a past
+  example as the format to match where one exists, and a check against the running system where the work reaches one.
+- **`lint` checks hook wiring.** Every guard here is a Claude Code hook, and a hook that is not in
+  `.claude/settings.json` does not run, while the roster and the seal still say it is on. lint now reports a missing
+  SubagentStop, Write/Edit, Bash, Agent or SubagentStart hook, a subagent or security gate script nothing runs, an
+  enforced policy whose hook is missing, and a stop-hook timeout too short for the second-model check.
+- **One approved example shown to every run.** A playbook's `examples/` folder held approved past output, but nothing
+  put it in front of the agent. The SubagentStart digest and the headless prompt now carry one, as the format to
+  match: the agent's roster `example`, else the first file named `good*`, else the first not named `bad*`, capped at
+  `exampleLines` (default 40). The path cannot leave the examples folder.
+- **Second-model check in live sessions** (opt-in: an agent's `verifier` with `"live": true`). The headless path has
+  had an independent reviewer since the verifier was added; a live session had only the agent's own word. When a run
+  changed at least `verifier.minFiles` files (default 3), the SubagentStop hook asks the verifier's provider to review
+  the diff since the run started against the task and the Definition of done, and sends the run back once on FAIL.
+  It fails open when the reviewer is unavailable. The settings template's SubagentStop timeout is now 360 s for it.
+- **Spec template: a Goal and confirmed Key decisions.** `spec.md` now opens with the decision or outcome the work feeds,
+  in the user's words and drawn out by interview, since only the user knows it; lists every decision the draft made
+  that the user did not state, each `[confirmed]` only after the user agrees; and keeps one spec per outcome the user
+  can check. `audit` flags a spec without a Goal or with unconfirmed decisions.
+- **Playbook template: an external check.** A job that deploys, migrates, publishes or configures something reads the
+  result back from that system (a health endpoint, a deployed version, a row count) instead of trusting its own report;
+  if it cannot reach the system, the check goes under UNVERIFIED.
+
 ## 1.10.0 — 2026-12-04
 
 Found by measuring two live projects on 1.9.1 (about 650 subagent runs and 2,300 logged events) and reading the

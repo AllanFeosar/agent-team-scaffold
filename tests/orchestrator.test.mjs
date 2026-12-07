@@ -350,7 +350,8 @@ test("playbook is injected into the prompt, and AGENT_TEAM_NO_PLAYBOOK=1 turns i
       "-e",
       `const src=(await import('node:fs')).readFileSync(${JSON.stringify(path.join(p.dir, ".agent-team", "orchestrator.mjs"))},'utf8');
        const start=src.indexOf('function buildPrompt'); const end=src.indexOf('// The prompt travels over stdin');
-       const fn=new Function('fs','path','TEAM_DIR','trimOutput', src.slice(start,end)+'; return buildPrompt;');
+       const ex=src.slice(src.indexOf('function playbookExample'), src.indexOf('function playbookDigest'));
+       const fn=new Function('fs','path','TEAM_DIR','trimOutput', ex+src.slice(start,end)+'; return buildPrompt;');
        const fs=await import('node:fs'); const path=await import('node:path');
        const bp=fn(fs.default,path.default,${JSON.stringify(path.join(p.dir, ".agent-team"))},(t)=>t);
        const a={name:'worker',selfVerification:'true'};
@@ -1958,4 +1959,159 @@ test("shell writes: judged by the Write/Edit rules; warn by default, refused und
   const before = shellEvents().length;
   assert.equal(sh("echo x > docs/a.md").status, 0);
   assert.equal(shellEvents().length, before, "off skips the parse");
+});
+
+// ---- 1.11.0: spec, verifier and environment layers ----
+const settingsFromTemplate = (p, edit = (s) => s) => {
+  const s = JSON.parse(fs.readFileSync(path.join(REPO, "assets", "settings.hooks.json.template"), "utf8"));
+  delete s._comment;
+  fs.writeFileSync(path.join(p.dir, ".claude", "settings.json"), JSON.stringify(edit(s), null, 2));
+};
+const agentsFromTemplate = (p) => fs.copyFileSync(path.join(REPO, "assets", "agents-md.template.md"), path.join(p.dir, "AGENTS.md"));
+
+test("templates: the spec asks for the goal and confirmed decisions; AGENTS.md has the risk table and the verification-plan rule; the playbook has an external check; the stop hook has time for a reviewer", () => {
+  const spec = fs.readFileSync(path.join(REPO, "assets", "spec-first.template.md"), "utf8");
+  assert.match(spec, /\*\*Goal\*\* — the decision or outcome this work feeds/);
+  assert.match(spec, /\*\*Key decisions\*\*.*\[confirmed\]/s);
+  assert.match(spec, /Keep specs small/);
+  const agents = fs.readFileSync(path.join(REPO, "assets", "agents-md.template.md"), "utf8");
+  assert.match(agents, /### Always do, ask first, never do/);
+  assert.match(agents, /\*\*Verification plan\*\* \(any multi-step task\)/);
+  const pb = fs.readFileSync(path.join(REPO, "assets", "playbook.template.md"), "utf8");
+  assert.match(pb, /\| external check \|/);
+  assert.match(pb, /\*\*External checks\.\*\*/);
+  const hooks = JSON.parse(fs.readFileSync(path.join(REPO, "assets", "settings.hooks.json.template"), "utf8"));
+  assert.equal(hooks.hooks.SubagentStop[0].hooks[0].timeout, 360);
+});
+
+test("lint: live-session guards that are not wired in .claude/settings.json are reported", () => {
+  const p = makeProject();
+  const wiring = () => run(p, ["lint"]).out.split("\n").filter((l) => /settings\.json|hook/.test(l));
+  assert.ok(wiring().some((l) => /\[error\] no \.claude\/settings\.json: none of the live-session guards run/.test(l)));
+  settingsFromTemplate(p);
+  assert.deepEqual(wiring().filter((l) => /no (PreToolUse|SubagentStop|SubagentStart) hook|exists but no/.test(l)), [], "the template wires every guard");
+  settingsFromTemplate(p, (s) => {
+    s.hooks.PreToolUse = s.hooks.PreToolUse.filter((e) => !/Bash/.test(e.matcher) && !/Write/.test(e.matcher));
+    return s;
+  });
+  const out = run(p, ["lint"]).out;
+  assert.match(out, /\[error\] no PreToolUse hook for Write runs orchestrator\.mjs/);
+  assert.match(out, /\[error\] no PreToolUse hook for Edit runs orchestrator\.mjs/);
+  assert.match(out, /\[warn\] no PreToolUse hook for Bash runs orchestrator\.mjs/);
+  setRoster(p, { shellWritePolicy: "enforce" });
+  assert.match(run(p, ["lint"]).out, /\[error\] no PreToolUse hook for Bash/, "an enforced policy without its hook is an error");
+  settingsFromTemplate(p);
+  fs.mkdirSync(path.join(p.dir, ".claude", "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(p.dir, ".claude", "hooks", "subagent-gate.sh"), "exit 0\n");
+  assert.match(run(p, ["lint"]).out, /subagent-gate\.sh exists but no SubagentStop hook runs it/);
+  setRoster(p, { agents: [{ ...JSON.parse(fs.readFileSync(path.join(p.dir, ".agent-team", "roster.json"), "utf8")).agents[0], verifier: { provider: "fake", live: true } }] });
+  settingsFromTemplate(p, (s) => {
+    s.hooks.SubagentStop[0].hooks[0].timeout = 30;
+    return s;
+  });
+  assert.match(run(p, ["lint"]).out, /live second-model check but the SubagentStop hook's timeout is 30s/);
+});
+
+test("audit: ranks the top gaps with file, problem and fix, and lists each risky action with what enforces it", () => {
+  const p = makeProject();
+  fs.mkdirSync(path.join(p.dir, ".claude", "hooks"), { recursive: true });
+  settingsFromTemplate(p);
+  agentsFromTemplate(p);
+  fs.writeFileSync(path.join(p.dir, "CLAUDE.md"), "See [AGENTS.md](AGENTS.md).\n");
+  fs.mkdirSync(path.join(p.dir, "docs", "specs", "f1"), { recursive: true });
+  fs.writeFileSync(path.join(p.dir, "docs", "specs", "f1", "spec.md"), "# F1\n- **Problem** — x\n\n## Key decisions\n- use a queue [confirmed]\n- retry three times\n");
+  const r = run(p, ["audit"]);
+  assert.match(r.out, /^Top 5 of \d+ gap\(s\), most severe first:/m);
+  assert.match(r.out, /1\. \[high, guardrails\]/);
+  assert.match(r.out, /problem: .*\n   fix: /);
+  assert.match(r.out, /LOGS ONLY\s+never\s+Change another agent's files/, "shellWritePolicy defaults to warn");
+  assert.match(r.out, /hook\s+never\s+Edit hooks, agent files/);
+  assert.match(r.out, /TEMPLATE ROW\s+ask first/);
+  assert.equal(r.status, 1, "a high-severity gap fails the command");
+  const rep = JSON.parse(run(p, ["audit", "--json"]).out);
+  const files = rep.findings.map((f) => f.file);
+  assert.ok(files.includes("docs/specs/f1/spec.md"));
+  assert.ok(rep.findings.some((f) => /no Goal/.test(f.problem)));
+  assert.ok(rep.findings.some((f) => /1 key decision\(s\) in the spec are not \[confirmed\]/.test(f.problem)));
+  assert.ok(rep.findings.some((f) => f.area === "knowledge" && /no approved example/.test(f.problem)));
+  assert.ok(rep.findings.every((f) => f.file && f.problem && f.fix && [1, 2, 3].includes(f.sev)));
+  // a risky action with no hook and no reason is high severity; with a reason it is listed but not a gap
+  fs.appendFileSync(path.join(p.dir, "AGENTS.md"), "");
+  const agentsMd = fs.readFileSync(path.join(p.dir, "AGENTS.md"), "utf8").replace(/\| <project-specific risky action, e\.g\. run a migration[^\n]*\n/, "| Drop a database table | never | none |\n").replace(/\| <project-specific risky action, e\.g\. push[^\n]*\n/, "| Send email to customers | ask first | none — the mail API key is not on this machine |\n");
+  fs.writeFileSync(path.join(p.dir, "AGENTS.md"), agentsMd);
+  setRoster(p, { shellWritePolicy: "enforce", tamperPolicy: "enforce", modelPolicy: "enforce" });
+  const after = JSON.parse(run(p, ["audit", "--json"]).out);
+  const drop = after.findings.find((f) => /Drop a database table/.test(f.problem));
+  assert.equal(drop.sev, 3);
+  assert.match(drop.file, /^AGENTS\.md:\d+$/);
+  assert.ok(!after.findings.some((f) => /Send email/.test(f.problem)));
+  assert.equal(after.risky.find((x) => /Send email/.test(x.action)).status, "none, with a reason");
+  assert.ok(!after.risky.some((x) => x.status === "logs only"), "every policy the table names is now enforced");
+  assert.match(run(p, ["audit", "--all"]).out, /^All \d+ of \d+ gap/m);
+});
+
+test("hook SubagentStart and the headless prompt: one approved example is shown as the format to match", () => {
+  const p = makeProject();
+  const ex = path.join(p.dir, ".agent-team", "tentacles", "worker", "examples");
+  fs.mkdirSync(ex, { recursive: true });
+  fs.writeFileSync(path.join(ex, "bad-sloppy.md"), "BAD EXAMPLE\n");
+  fs.writeFileSync(path.join(ex, "another.md"), "ANOTHER\n");
+  fs.writeFileSync(path.join(ex, "good-report.md"), "## Summary\nGOOD EXAMPLE\n" + "line\n".repeat(60));
+  const ctx = () => JSON.parse(hook(p, "SubagentStart", { agent_type: "worker", agent_id: "x" + Math.random() }).out).hookSpecificOutput.additionalContext;
+  let c = ctx();
+  assert.match(c, /## Format to match \(an approved past output: \.agent-team\/tentacles\/worker\/examples\/good-report\.md\)/);
+  assert.match(c, /GOOD EXAMPLE/);
+  assert.doesNotMatch(c, /BAD EXAMPLE/);
+  assert.match(c, /truncated; the whole example is/, "capped at exampleLines (40)");
+  setRoster(p, { exampleLines: 100 });
+  assert.doesNotMatch(ctx(), /truncated; the whole example/);
+  const rp = path.join(p.dir, ".agent-team", "roster.json");
+  const r = JSON.parse(fs.readFileSync(rp, "utf8"));
+  r.agents[0].example = "examples/another.md";
+  fs.writeFileSync(rp, JSON.stringify(r));
+  c = ctx();
+  assert.match(c, /ANOTHER/);
+  assert.doesNotMatch(c, /GOOD EXAMPLE/);
+  r.agents[0].example = "../../../roster.json";
+  fs.writeFileSync(rp, JSON.stringify(r));
+  assert.doesNotMatch(ctx(), /Format to match/, "an example path cannot leave the examples folder");
+  fs.rmSync(ex, { recursive: true });
+  delete r.agents[0].example;
+  fs.writeFileSync(rp, JSON.stringify(r));
+  assert.doesNotMatch(ctx(), /Format to match/, "no examples, no section");
+});
+
+test("hook SubagentStop: an opt-in second model reviews a complex live build, sends a FAIL back once, and skips small changes", () => {
+  const p = makeProject({ agent: { verifier: { provider: "fake", live: true, minFiles: 2 } } });
+  const ok = "CHECKS\n1. PASS — x — evidence: y\nUNVERIFIED: none";
+  const transcript = (brief) => {
+    const t = path.join(p.home, "t-" + Math.random() + ".jsonl");
+    fs.writeFileSync(t, [JSON.stringify({ type: "user", message: { role: "user", content: brief } }), JSON.stringify({ type: "assistant", message: { id: "m", model: "claude-sonnet-5-5", usage: { output_tokens: 1 }, content: [{ type: "text", text: ok }] } })].join("\n") + "\n");
+    return t;
+  };
+  const runOnce = (id, brief, files, extra = {}) => {
+    hook(p, "SubagentStart", { agent_type: "worker", agent_id: id, cwd: p.dir });
+    for (const f of files) fs.writeFileSync(path.join(p.dir, "src", f), id);
+    return hook(p, "SubagentStop", { agent_type: "worker", agent_id: id, agent_transcript_path: transcript(brief), last_assistant_message: ok, ...extra });
+  };
+  fs.mkdirSync(path.join(p.dir, "src"), { recursive: true });
+  const failed = runOnce("v1", "Add the endpoint. DO:VERDICT:FAIL", ["a.txt", "b.txt"]);
+  assert.equal(failed.status, 2, failed.out);
+  assert.match(failed.out, /A second model \(fake\) reviewed this change .* does not agree it is done/s);
+  assert.match(failed.out, /fake reviewer rejects this change/);
+  assert.equal(hook(p, "SubagentStop", { agent_type: "worker", agent_id: "v1", agent_transcript_path: transcript("DO:VERDICT:FAIL"), last_assistant_message: ok, stop_hook_active: true }).status, 0, "sent back once, never a loop");
+  git(p.dir, "add", "-A");
+  git(p.dir, "commit", "-qm", "v1");
+  assert.equal(runOnce("v2", "Add the endpoint.", ["c.txt", "d.txt"]).status, 0, "PASS lets it through");
+  assert.ok(events(p).some((e) => e.type === "live_verifier" && e.verdict === "PASS" && e.files === 2));
+  git(p.dir, "add", "-A");
+  git(p.dir, "commit", "-qm", "v2");
+  const before = events(p).filter((e) => e.type === "live_verifier").length;
+  assert.equal(runOnce("v3", "Tiny fix. DO:VERDICT:FAIL", ["e.txt"]).status, 0, "under minFiles: no review, no cost");
+  assert.equal(events(p).filter((e) => e.type === "live_verifier").length, before);
+  const off = makeProject({ agent: { verifier: { provider: "fake" } } });
+  hook(off, "SubagentStart", { agent_type: "worker", agent_id: "h1", cwd: off.dir });
+  fs.mkdirSync(path.join(off.dir, "src"), { recursive: true });
+  for (const f of ["a", "b", "c"]) fs.writeFileSync(path.join(off.dir, "src", f), "x");
+  assert.equal(hook(off, "SubagentStop", { agent_type: "worker", agent_id: "h1", last_assistant_message: ok }).status, 0, "a headless-only verifier does not run in a live session");
 });

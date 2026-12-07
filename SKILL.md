@@ -216,7 +216,11 @@ and has no interest in unattended or cross-provider dispatch.
 - **Seal, last.** Once step 3b's files exist and the user has reviewed them,
   ask the user to run `node .agent-team/orchestrator.mjs seal` at a terminal
   (it refuses without a TTY, so a worker cannot do it). Then
-  `node .agent-team/orchestrator.mjs lint` — it must report 0 errors.
+  `node .agent-team/orchestrator.mjs lint` — it must report 0 errors, including
+  the hook-wiring checks (a guard missing from `.claude/settings.json` is off).
+  Then `node .agent-team/orchestrator.mjs audit` and walk the user through its
+  top 5 gaps, especially any risky action in AGENTS.md's always / ask first /
+  never table that no hook enforces.
 
 ### 6. Generate/append `AGENTS.md` and provider-specific pointers
 Fill [assets/agents-md.template.md](assets/agents-md.template.md): routing

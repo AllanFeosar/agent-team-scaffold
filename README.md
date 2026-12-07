@@ -101,7 +101,8 @@ node .agent-team/orchestrator.mjs stamp write|check [label]  reuse a passed chec
 node .agent-team/orchestrator.mjs plan [--json]              batches of queue items that can run in parallel
 node .agent-team/orchestrator.mjs tier "<task>"                which tier and effort should this task START on? (learns from your own dispatch history)
 node .agent-team/orchestrator.mjs stop | resume              kill switch
-node .agent-team/orchestrator.mjs lint                       mechanical checks on the generated setup
+node .agent-team/orchestrator.mjs lint                       mechanical checks on the generated setup, including hook wiring
+node .agent-team/orchestrator.mjs audit [--all] [--json]     top 5 gaps (file, problem, exact fix) and every risky action with its hook
 node .agent-team/orchestrator.mjs log [n]                    last n lines of the run record
 node .agent-team/orchestrator.mjs status | quota             queue summary / real quota per provider
 ```

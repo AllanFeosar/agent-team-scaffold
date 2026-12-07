@@ -27,6 +27,29 @@ unresolved ownership overlap from the roster-proposal step, not something
 to improvise at dispatch time. Provider column mirrors roster.json's
 "provider" field for that agent — keep both in sync. -->
 
+### Always do, ask first, never do
+Sorted by what a mistake costs. A line in this file is a request: an agent can still ignore it. A
+hook is a rule: it runs at the tool, and the agent cannot get past it. So every **ask first** and
+**never** row names the hook that enforces it, or says `none` and why. `orchestrator.mjs audit`
+reads this table and lists every risky row that no hook enforces.
+
+| Action | Bucket | Enforced by |
+|--------|--------|-------------|
+| Run its own self-verification and tests; fix what it broke | always | — |
+| Change files inside its own ownership | always | — |
+| End every report with the playbook's PASS/FAIL lines and UNVERIFIED list | always | SubagentStop hook (`reportPolicy`) |
+| Before any multi-step task, state its verification plan (see below) | always | — |
+| Use a stronger model than the agent declares | ask first | PreToolUse(Agent) hook (`modelPolicy`; `[escalate: reason]`) |
+| <project-specific risky action, e.g. run a migration on a shared database> | ask first | <hook that enforces it, or `none` — why> |
+| <project-specific risky action, e.g. push, deploy, send a message, spend money> | ask first | <hook, or `none` — why> |
+| Change another agent's files | never | PreToolUse(Write/Edit) hook (`ownershipPolicy`); shell writes (`shellWritePolicy`) |
+| Edit hooks, agent files, playbooks or roster.json | never | PreToolUse protected-file hook + the seal (`integrity`) |
+| Commit a security-sensitive change without an audit-log entry | never | security gate (commit hook) |
+| Delete, skip or weaken a test to make a check pass | never | SubagentStop tamper check (`tamperPolicy`) |
+<!-- Bucket is one of: always, ask first, never. Replace the <...> rows with this project's own risky
+actions and delete the ones that do not apply. A risky row whose hook is `none` is a decision, so say
+why; `audit` flags it until it has a hook or a reason. -->
+
 ### Two dispatch paths, one set of rules
 
 **Interactive path** (a human is in a live session): the orchestrating
@@ -99,6 +122,13 @@ solving the wrong problem. Every dispatch states, explicitly:
 - **Relevant contract files** — which `.claude/contracts/*.md` this agent
   should read first, even though its own agent.md/CONTEXT.md already says so
   generally
+- **Verification plan** (any multi-step task) — before work starts, the checks
+  that will prove it done, precise enough to fail ("the report has three
+  sections, each ending with a recommendation", not "make it look good"); where
+  one exists, a past example of the output as the format to match; and, where
+  the work reaches a running system, the check against that system rather than
+  the agent's word ("GET /health on staging returns 200"). Verification is then
+  part of every build, not something to remember to ask for
 
 ### Reports are evidence, not proof
 Before acting on a subagent's report, check the one claim the next step

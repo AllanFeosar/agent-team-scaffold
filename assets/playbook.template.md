@@ -105,6 +105,15 @@ clean, high quality, good, robust. A check that cannot fail is not a check.
 |---|-------|----------|------------|-------------|
 | 1 | Self-verification passes | exit code 0 | `<selfVerification command>` | gate + orchestrator |
 | 2 | <specific to this layer> | <evidence type> | <command or procedure> | gate (inside check 1) / agent-reported |
+| 3 | <external: the running system agrees, where this job reaches one> | <a response, a status, a row count read FROM the system> | <e.g. `curl -fsS https://staging.example/health`, a query against the deployed database> | external check |
+| 4 | <format matches an approved example in `examples/`, where one exists> | <the sections / fields that must match> | <compare against `examples/<file>`> | agent-reported / gate |
+
+**External checks.** When a job deploys, migrates, publishes or configures something
+that runs elsewhere, the agent saying it worked is not evidence: one check reads
+the result back from the system itself (a health endpoint, a deployed version
+string, a row count, a sent message's id). Mark it `external check`. If the agent
+cannot reach that system, the check goes under UNVERIFIED with what a person must
+look at, never PASS. Drop this row for a layer that never touches a running system.
 
 **Enforced by** is honest on purpose. The `SubagentStop` gate and
 `orchestrator.mjs` run exactly one command — the self-verification
@@ -141,7 +150,11 @@ rules file in files/ or an example in examples/ if one exists>
 ## Toolbox
 Saved tools for this job: `files/INDEX.md`. Approved past work:
 `examples/`. Use a saved file before rebuilding it; if you rebuild
-something that should exist, say so in your report.
+something that should exist, say so in your report. The orchestrator shows
+every run one approved example as the format to match: the first file in
+`examples/` whose name starts with `good`, else the first not named `bad*`
+(the agent's `"example"` in roster.json picks another; roster `exampleLines`
+caps how much of it is shown, default 40 lines).
 ```
 
 ---

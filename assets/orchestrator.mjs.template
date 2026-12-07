@@ -36,7 +36,9 @@
 //   node orchestrator.mjs seal | integrity       - record / verify a signed hash of the gate config, hooks, agent
 //                                                   files and playbooks (seal needs a person at a TTY)
 //   node orchestrator.mjs stop | resume          - kill switch: halt running workers, block new dispatches
-//   node orchestrator.mjs lint                   - mechanical checks on the generated setup (sizes, placeholders, allowlist)
+//   node orchestrator.mjs lint                   - mechanical checks on the generated setup (sizes, placeholders, allowlist, hook wiring)
+//   node orchestrator.mjs audit [--all] [--json] - the top 5 gaps across instructions, specs, knowledge, skills and guardrails
+//                                                  (file, problem, exact fix), and every risky action with the hook that enforces it
 //   node orchestrator.mjs stamp write|check|show - remember that a check passed for THIS exact tree, so the next role reuses it
 //   node orchestrator.mjs tier "<task>"         - which model tier should this task START on? (light only for clearly mechanical work)
 //   node orchestrator.mjs plan [--json]         - group open queue items into batches that can run in parallel worktrees
@@ -191,9 +193,11 @@ function buildPrompt(agent, taskText, priorFailure, roster = {}) {
   const startup = roster.featureList
     ? `\n## Startup routine\nBefore changing anything: read the git log, ${roster.progressFile || "the progress notes"}, and ${roster.featureList}. Pick the single highest-priority feature whose "passes" is false and work on only that one. ${roster.initScript ? `Run ${roster.initScript} and a basic end-to-end check first, so a broken starting state is fixed before new work. ` : ""}Set "passes" to true only after the feature's steps verifiably work; you may not add, remove or otherwise edit feature entries or tests. Commit with a descriptive message and update the progress notes before finishing.`
     : "";
+  const example = playbook ? playbookExample(agent.name, { ...roster, agents: [agent] }) : null;
   const parts = [
     context,
     playbook ? `\n## Playbook\n${playbook}` : "",
+    example ? `\n${example}` : "",
     startup,
     `\n## Task\n${taskText}`,
     `\n## Completion criterion\nThe task is done when the change is made AND this command passes: \`${agent.selfVerification}\`. Run it yourself before finishing; the orchestrator re-checks it independently regardless.${playbook ? " Also run every check in the playbook's Definition of done and end your output with one PASS|FAIL line per check (with the evidence you observed) and an UNVERIFIED list." : ""} Never delete, skip or weaken a test to make a check pass, and do not edit .agent-team/, .claude/hooks/, .claude/agents/ or any PLAYBOOK.md — the orchestrator detects both and rejects the work.`,
@@ -1241,7 +1245,234 @@ function lintProject() {
     add("warn", "roster has a securityAgent but no .claude/security-sensitive-paths.txt — falling back to roster.securitySensitivePaths globs (the commit-time hook reads the .txt, so the two can disagree)");
   }
   if (roster.featureList && !fs.existsSync(path.join(ROOT, roster.featureList))) add("error", `featureList "${roster.featureList}" does not exist`);
+  for (const w of hookWiring(roster)) add(w.level, w.msg);
   return findings;
+}
+
+// Are the live-session guards actually wired? Every hard rule here runs as a Claude Code hook, and a hook that is not
+// in .claude/settings.json does not run: delete one matcher and that guard is silently off, while lint, the seal and
+// the roster all still say it is on. Reads settings.json and settings.local.json; a matcher is a regex over the tool
+// name ("" or "*" = every tool). Returns { level, msg, file, fix }.
+const POLICY_DEFAULTS = { modelPolicy: "warn", ownershipPolicy: "enforce", shellWritePolicy: "warn", protectedPolicy: "enforce", tamperPolicy: "warn", reportPolicy: "enforce", loopPolicy: "enforce" };
+function readHookSettings() {
+  const hooks = {};
+  let found = false;
+  for (const f of ["settings.json", "settings.local.json"]) {
+    const p = path.join(ROOT, ".claude", f);
+    if (!fs.existsSync(p)) continue;
+    found = true;
+    let s;
+    try {
+      s = JSON.parse(fs.readFileSync(p, "utf8"));
+    } catch {
+      continue;
+    }
+    for (const [ev, list] of Object.entries((s && s.hooks) || {})) if (Array.isArray(list)) (hooks[ev] ||= []).push(...list);
+  }
+  return found ? hooks : null;
+}
+function hookCommands(hooks, event, tool) {
+  const out = [];
+  for (const entry of (hooks && hooks[event]) || []) {
+    const m = entry.matcher;
+    let matches = true;
+    if (tool && m && m !== "*") {
+      try {
+        matches = new RegExp(`^(?:${m})$`).test(tool);
+      } catch {
+        matches = m === tool;
+      }
+    }
+    if (!matches) continue;
+    for (const h of entry.hooks || []) out.push({ text: [h.command || "", ...(h.args || [])].join(" "), timeout: Number(h.timeout) || 60 });
+  }
+  return out;
+}
+function hookWiring(roster) {
+  const out = [];
+  const settingsFile = ".claude/settings.json";
+  const live = fs.existsSync(path.join(ROOT, ".claude", "agents"));
+  if (!live) return out; // headless-only: no live session to guard
+  const hooks = readHookSettings();
+  if (!hooks) {
+    out.push({ level: "error", file: settingsFile, msg: `no ${settingsFile}: none of the live-session guards run (ownership, protected files, report check, loop-breaker)`, fix: "merge assets/settings.hooks.json.template into .claude/settings.json" });
+    return out;
+  }
+  const orch = (event, tool) => hookCommands(hooks, event, tool).filter((h) => h.text.includes("orchestrator.mjs") && h.text.includes(event));
+  const fix = (what) => `add the ${what} entry from the scaffold's settings.hooks.json.template to ${settingsFile}`;
+  if (!orch("SubagentStop").length) out.push({ level: "error", file: settingsFile, msg: "no SubagentStop hook runs orchestrator.mjs: the report check, the tamper check, the second-model check and per-run usage records never run", fix: fix("SubagentStop") });
+  for (const tool of ["Write", "Edit"]) {
+    if (!orch("PreToolUse", tool).length) out.push({ level: "error", file: settingsFile, msg: `no PreToolUse hook for ${tool} runs orchestrator.mjs: a subagent can ${tool === "Write" ? "write" : "edit"} protected files and other agents' files`, fix: fix("PreToolUse Write|Edit|MultiEdit|NotebookEdit") });
+  }
+  if (!orch("PreToolUse", "Bash").length) {
+    const strict = [roster.loopPolicy, roster.shellWritePolicy].includes("enforce");
+    out.push({ level: strict ? "error" : "warn", file: settingsFile, msg: "no PreToolUse hook for Bash runs orchestrator.mjs: the loop-breaker and the shell-write ownership check never run", fix: fix("PreToolUse Bash|PowerShell") });
+  }
+  if (!orch("PreToolUse", "Agent").length && !orch("PreToolUse", "Task").length) {
+    out.push({ level: roster.modelPolicy === "enforce" ? "error" : "warn", file: settingsFile, msg: "no PreToolUse hook for Agent runs orchestrator.mjs: dispatches are not logged and modelPolicy cannot refuse an unexplained model upgrade", fix: fix("PreToolUse Agent|Task") });
+  }
+  if (!orch("SubagentStart").length) out.push({ level: "warn", file: settingsFile, msg: "no SubagentStart hook runs orchestrator.mjs: agents never get their playbook digest, example or working-economy note", fix: fix("SubagentStart") });
+  const hookDir = path.join(ROOT, ".claude", "hooks");
+  const gate = ["subagent-gate.ps1", "subagent-gate.sh"].find((f) => fs.existsSync(path.join(hookDir, f)));
+  if (gate && !hookCommands(hooks, "SubagentStop").some((h) => h.text.includes(gate))) {
+    out.push({ level: "error", file: settingsFile, msg: `.claude/hooks/${gate} exists but no SubagentStop hook runs it: the layer checks it holds never run`, fix: `add a SubagentStop hook running .claude/hooks/${gate} (REFERENCE.md, the self-verification gate)` });
+  }
+  const sec = ["security-gate.ps1", "security-gate.sh"].find((f) => fs.existsSync(path.join(hookDir, f)));
+  if (roster.securityAgent && sec) {
+    const preCommit = [".githooks/pre-commit", ".git/hooks/pre-commit"].map((f) => path.join(ROOT, f)).find((f) => fs.existsSync(f) && fs.readFileSync(f, "utf8").includes("security-gate"));
+    if (!preCommit && !hookCommands(hooks, "PreToolUse", "Bash").some((h) => h.text.includes(sec))) {
+      out.push({ level: "error", file: settingsFile, msg: `.claude/hooks/${sec} exists but neither a PreToolUse Bash hook nor a git pre-commit hook runs it: security-sensitive commits are not gated`, fix: `wire .claude/hooks/${sec} as a PreToolUse Bash|PowerShell hook, or from .githooks/pre-commit with core.hooksPath set` });
+    }
+  }
+  const liveV = (roster.agents || []).filter((a) => a.verifier && a.verifier.live);
+  const stopT = Math.max(0, ...orch("SubagentStop").map((h) => h.timeout));
+  if (liveV.length && orch("SubagentStop").length && stopT < 330) {
+    out.push({ level: "warn", file: settingsFile, msg: `${liveV.map((a) => a.name).join(", ")} ha${liveV.length > 1 ? "ve" : "s"} a live second-model check but the SubagentStop hook's timeout is ${stopT}s: the reviewer can take up to 300s, and a hook that times out lets the run through unchecked`, fix: `set the orchestrator SubagentStop hook's "timeout" to 360 in ${settingsFile}` });
+  }
+  return out;
+}
+
+// =====================================================================================================
+// `audit` — the setup as a whole, ranked: the instruction files, the knowledge base, the skills and the guardrails.
+// =====================================================================================================
+// lint answers "is anything broken"; audit answers "what are the few gaps that matter most, where, and what exactly
+// fixes each", and lists every risky action in AGENTS.md's always / ask first / never table with the hook that
+// enforces it. A rule in an instructions file is a request an agent can ignore; only a hook is a rule it cannot pass.
+//   node .agent-team/orchestrator.mjs audit [--all] [--json]
+const AUDIT_AREAS = ["guardrails", "instructions", "spec", "knowledge", "skills", "setup"];
+function riskTable(text) {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const start = lines.findIndex((l) => /^#{2,4}\s+Always do, ask first, never do/i.test(l));
+  if (start < 0) return null;
+  const rows = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^#{1,4}\s/.test(l)) break;
+    if (!/^\|/.test(l) || /^\|\s*-/.test(l)) continue;
+    const cells = l.split("|").slice(1, -1).map((c) => c.trim());
+    if (cells.length < 3 || /^action$/i.test(cells[0])) continue;
+    rows.push({ action: cells[0], bucket: cells[1].toLowerCase(), enforcedBy: cells[2], line: i + 1 });
+  }
+  return rows;
+}
+function enforcement(row, roster) {
+  if (/^<.*>$/.test(row.action) || /^<.*>$/.test(row.enforcedBy)) return { status: "placeholder" };
+  const by = row.enforcedBy.replace(/`/g, "");
+  if (!by || /^(—|-|–|n\/a)$/i.test(by) || /^none\b/i.test(by)) {
+    return { status: /^none\s*[—–-]\s*\S/i.test(by) ? "none, with a reason" : "none" };
+  }
+  // A named policy that only logs does not stop anything: the row says "enforced", the roster says "warn".
+  const weak = Object.keys(POLICY_DEFAULTS).filter((k) => by.includes(k)).filter((k) => (["off", "warn", "enforce"].includes(roster[k]) ? roster[k] : POLICY_DEFAULTS[k]) !== "enforce");
+  if (weak.length) return { status: "logs only", weak };
+  return { status: "hook" };
+}
+function auditProject() {
+  const findings = [];
+  const add = (sev, area, file, problem, fixText) => findings.push({ sev, area, file, problem, fix: fixText });
+  const roster = fs.existsSync(ROSTER_PATH) ? readJson(ROSTER_PATH) : { agents: [] };
+  const rel = (p) => path.relative(ROOT, p).split(path.sep).join("/");
+
+  // guardrails: the hooks themselves, the seal, and the risky actions in AGENTS.md
+  const wiring = hookWiring(roster);
+  for (const w of wiring) add(w.level === "error" ? 3 : 2, "guardrails", w.file, w.msg, w.fix);
+  const v = verifyIntegrity(ROOT, roster);
+  if (!v.sealed) add(2, "guardrails", ".agent-team/integrity.json", "the project is not sealed, so an edit to the hooks, agent files or playbooks is not detected", "review them, then run `node .agent-team/orchestrator.mjs seal` at a terminal");
+  else if (v.problems.length) add(3, "guardrails", ".agent-team/integrity.json", `the seal does not match (${v.problems.slice(0, 2).join("; ")}): the stop gate's tamper check fails on every run, and after three its circuit breaker lets results through unchecked`, "review `git diff` of those files; revert, or run `node .agent-team/orchestrator.mjs seal` if the change is intended");
+
+  // instructions: CLAUDE.md / AGENTS.md
+  const agentsPath = path.join(ROOT, "AGENTS.md");
+  const claudePath = path.join(ROOT, "CLAUDE.md");
+  const agentsText = fs.existsSync(agentsPath) ? fs.readFileSync(agentsPath, "utf8") : null;
+  if (!agentsText) add(3, "instructions", "AGENTS.md", "there is no AGENTS.md: no routing table, no orchestration rules", "generate it from the scaffold's agents-md.template.md (SKILL.md step 6)");
+  if (!fs.existsSync(claudePath)) add(2, "instructions", "CLAUDE.md", "there is no CLAUDE.md, so Claude Code does not load AGENTS.md on its own", "create CLAUDE.md from instructions-pointer.template.md: a short pointer to AGENTS.md");
+  else {
+    const c = fs.readFileSync(claudePath, "utf8");
+    const n = c.split("\n").length;
+    if (!/AGENTS\.md/.test(c)) add(2, "instructions", "CLAUDE.md", "CLAUDE.md does not point at AGENTS.md, so the orchestration rules may never be read in a Claude Code session", "add `See [AGENTS.md](AGENTS.md).` near the top");
+    else if (n > 120) add(1, "instructions", "CLAUDE.md", `CLAUDE.md is ${n} lines and also points at AGENTS.md: two sources of rules drift apart, and every line is in every prompt`, "move the rules into AGENTS.md and keep CLAUDE.md a short pointer plus anything Claude-specific");
+  }
+  const risky = [];
+  if (agentsText) {
+    const rows = riskTable(agentsText);
+    if (!rows) add(2, "guardrails", "AGENTS.md", "no always / ask first / never table: nothing says which actions are autopilot, which need a person, and which are forbidden, or what enforces each", "copy the `### Always do, ask first, never do` section from the scaffold's agents-md.template.md and fill in this project's risky actions");
+    else {
+      for (const r of rows) {
+        if (!/^(ask first|never)$/.test(r.bucket)) continue;
+        const e = enforcement(r, roster);
+        risky.push({ ...r, ...e });
+        const where = `AGENTS.md:${r.line}`;
+        if (e.status === "placeholder") add(2, "guardrails", where, `the risky-actions table still has a template row (${r.action.slice(0, 60)})`, "replace it with one of this project's risky actions and the hook that enforces it, or delete it");
+        else if (e.status === "none") add(r.bucket === "never" ? 3 : 2, "guardrails", where, `"${r.action}" is "${r.bucket}" but no hook enforces it: it is a request an agent can ignore`, `add a PreToolUse hook that refuses it (a command pattern for Bash, a path for Write/Edit), or write "none — <why a hook is not possible>" in the Enforced by column`);
+        else if (e.status === "logs only") add(r.bucket === "never" ? 3 : 2, "guardrails", where, `"${r.action}" is "${r.bucket}" but ${e.weak.join(", ")} ${e.weak.length > 1 ? "are" : "is"} not "enforce": the hook logs it and lets it through`, `set ${e.weak.map((k) => `"${k}": "enforce"`).join(" and ")} in .agent-team/roster.json, or move the row to "ask first"`);
+      }
+    }
+    if (!/verification plan/i.test(agentsText)) add(1, "instructions", "AGENTS.md", "no rule that a multi-step task states its verification plan before work starts, so checking is whatever each dispatch happens to say", "add the Verification plan bullet to `### Writing a good dispatch` from the scaffold's agents-md.template.md");
+  }
+
+  // spec: the goal and the decisions a person confirmed
+  const specDir = path.join(ROOT, "docs", "specs");
+  if (fs.existsSync(specDir)) {
+    for (const d of fs.readdirSync(specDir, { withFileTypes: true }).filter((e) => e.isDirectory())) {
+      const sp = path.join(specDir, d.name, "spec.md");
+      if (!fs.existsSync(sp)) continue;
+      const t = fs.readFileSync(sp, "utf8");
+      if (!/^\s*[-*]?\s*\**Goal\**/im.test(t)) add(2, "spec", rel(sp), "the spec has no Goal: the decision or outcome the work feeds, in the user's words. Without it agents optimise the task, not the outcome", "interview the user for it (one question at a time) and add a Goal line at the top");
+      // the bullets under a "Key decisions" heading or bold label, up to the next heading or non-bullet paragraph
+      const lines = t.replace(/\r\n/g, "\n").split("\n");
+      const at = lines.findIndex((l) => /^(#{1,4}\s*|[-*]\s*\**)?Key decisions\b/i.test(l.trim()));
+      let open = 0;
+      if (at >= 0) {
+        for (let i = at + 1; i < lines.length; i++) {
+          const l = lines[i];
+          if (/^#{1,4}\s/.test(l) || (/^\S/.test(l) && !/^[-*]\s/.test(l))) break;
+          if (/^\s*[-*]\s+\S/.test(l) && !/\[confirmed\]/i.test(l)) open++;
+        }
+      }
+      if (open) add(2, "spec", rel(sp), `${open} key decision(s) in the spec are not [confirmed] by the user`, "ask the user about each one explicitly and mark it [confirmed]; do not dispatch the tasks until then");
+    }
+  }
+
+  // knowledge: playbooks, their examples, the contracts
+  for (const a of (roster.agents || []).filter((x) => !x.dormant)) {
+    const pb = path.join(TEAM_DIR, "tentacles", a.name, "PLAYBOOK.md");
+    if (!fs.existsSync(pb)) continue;
+    const t = fs.readFileSync(pb, "utf8");
+    const unconfirmed = (t.match(/\[UNCONFIRMED\]/g) || []).length;
+    if (unconfirmed) add(2, "knowledge", rel(pb), `${unconfirmed} playbook line(s) are [UNCONFIRMED]: the agent follows rules nobody decided`, "go through them with the user one at a time and mark each [confirmed], or delete it");
+    if (!playbookExample(a.name, roster)) add(1, "knowledge", rel(path.join(TEAM_DIR, "tentacles", a.name, "examples")) + "/", `${a.name} has no approved example, so every run guesses the format of its output`, "save one approved past output there as good-<name>.<ext>; it is shown to every run as the format to match");
+  }
+  const contracts = path.join(ROOT, ".claude", "contracts");
+  if (fs.existsSync(contracts)) {
+    for (const f of fs.readdirSync(contracts).filter((x) => x.endsWith(".md"))) {
+      const t = fs.readFileSync(path.join(contracts, f), "utf8");
+      const ph = (t.match(/<[a-z][^<>\n]{3,80}>/gi) || []).filter((x) => !/^<\/?[a-z]+(\s[^>]*)?>$/i.test(x) || /\s/.test(x.slice(1, -1)));
+      if (ph.length >= 3) add(1, "knowledge", `.claude/contracts/${f}`, `${ph.length} template placeholders are still in this contract (e.g. ${ph[0]}), so agents read a blank where the shared truth should be`, "fill it from the code, or delete the sections that do not apply");
+    }
+  }
+
+  // setup and skills: everything else lint finds, minus what is already above
+  const seen = new Set(wiring.map((w) => w.msg));
+  for (const f of lintProject().filter((x) => !seen.has(x.msg))) {
+    const m = f.msg.match(/^agent ([\w-]+):/);
+    const isSkill = /skill/i.test(f.msg);
+    const dash = f.msg.indexOf(" — ");
+    add(f.level === "error" ? 3 : 1, isSkill ? "skills" : "setup", m ? `.claude/agents/${m[1]}.md` : /roster/i.test(f.msg) ? ".agent-team/roster.json" : "(lint)", dash > 0 ? f.msg.slice(0, dash) : f.msg, dash > 0 ? f.msg.slice(dash + 3) : "see `orchestrator.mjs lint`");
+  }
+
+  findings.sort((x, y) => y.sev - x.sev || AUDIT_AREAS.indexOf(x.area) - AUDIT_AREAS.indexOf(y.area));
+  return { findings, risky };
+}
+function printAudit(rep, all) {
+  const label = { 3: "high", 2: "medium", 1: "low" };
+  const top = all ? rep.findings : rep.findings.slice(0, 5);
+  console.log(rep.findings.length ? `${all ? "All" : "Top"} ${top.length} of ${rep.findings.length} gap(s), most severe first:\n` : "No gaps found.\n");
+  top.forEach((f, i) => console.log(`${i + 1}. [${label[f.sev]}, ${f.area}] ${f.file}\n   problem: ${f.problem}\n   fix: ${f.fix}\n`));
+  if (!all && rep.findings.length > 5) console.log(`… ${rep.findings.length - 5} more: \`orchestrator.mjs audit --all\`\n`);
+  if (rep.risky.length) {
+    console.log("Risky actions (AGENTS.md, ask first / never) and what enforces them:");
+    const mark = { hook: "hook", "logs only": "LOGS ONLY", none: "NO HOOK", "none, with a reason": "no hook (reason given)", placeholder: "TEMPLATE ROW" };
+    for (const r of rep.risky) console.log(`  ${mark[r.status].padEnd(22)} ${r.bucket.padEnd(9)} ${r.action}${r.status === "hook" || r.status === "logs only" ? `  (${r.enforcedBy.replace(/`/g, "")})` : ""}`);
+  }
 }
 
 // A worker is not required to commit, and `git merge` only carries commits. Without this step a
@@ -1700,6 +1931,30 @@ function extractSection(text, heading) {
   return m ? m[0].trim() : "";
 }
 
+// One approved past output, shown as the format to match. Precise criteria say what must be true; an example shows
+// what done looks like, which a criterion alone does not. The playbook's `examples/` folder held them, but nothing put
+// one in front of the agent, so it had to think of opening it. Picks the agent's roster "example" if set, else the
+// first file whose name starts with "good", else the first not named "bad*" (bad examples are for the reviewer).
+function playbookExample(name, roster) {
+  const agent = (roster.agents || []).find((a) => a.name === name) || {};
+  const dir = path.join(TEAM_DIR, "tentacles", name, "examples");
+  let rel = agent.example ? String(agent.example).replace(/^examples[\\/]/, "") : null;
+  if (!rel) {
+    if (!fs.existsSync(dir)) return null;
+    const files = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && !e.name.startsWith(".")).map((e) => e.name).sort();
+    rel = files.find((f) => /^good/i.test(f)) || files.find((f) => !/^bad/i.test(f));
+  }
+  if (!rel) return null;
+  const file = path.join(dir, rel);
+  if (!file.startsWith(dir + path.sep) || !fs.existsSync(file)) return null;
+  const buf = fs.readFileSync(file);
+  if (buf.includes(0)) return null;
+  const max = Number(roster.exampleLines) || 40;
+  let lines = buf.toString("utf8").replace(/\r\n/g, "\n").trimEnd().split("\n");
+  if (lines.length > max) lines = [...lines.slice(0, max), `… (truncated; the whole example is .agent-team/tentacles/${name}/examples/${rel})`];
+  return [`## Format to match (an approved past output: .agent-team/tentacles/${name}/examples/${rel})`, "Match its structure and level of detail; the content is from another task.", "```", ...lines, "```"].join("\n");
+}
+
 function playbookDigest(name, roster) {
   if (process.env.AGENT_TEAM_NO_PLAYBOOK === "1") return null; // A/B evals: same task without the playbook
   const p = path.join(TEAM_DIR, "tentacles", name, "PLAYBOOK.md");
@@ -1710,11 +1965,13 @@ function playbookDigest(name, roster) {
   const max = Number(roster.playbookDigestLines) || 80;
   let body = parts.join("\n\n").split("\n");
   if (body.length > max) body = [...body.slice(0, max), `… (truncated; the full playbook is .agent-team/tentacles/${name}/PLAYBOOK.md)`];
+  const example = playbookExample(name, roster);
   return [
     `## Your playbook (injected by the orchestrator; source: .agent-team/tentacles/${name}/PLAYBOOK.md)`,
     'Follow it. End your final report with the CHECKS / UNVERIFIED block described under "Definition of done"; a report without it is sent back once.',
     "",
     body.join("\n"),
+    ...(example ? ["", example] : []),
   ].join("\n");
 }
 
@@ -1874,6 +2131,30 @@ const hasProofBlock = (s) => /UNVERIFIED|\bnot verified\b/i.test(s || "") && /\b
 const HANDBACK_TOOL = /handback/i;
 function handbackText(input) {
   for (const k of ["message", "report", "result", "text", "content"]) if (typeof (input || {})[k] === "string") return input[k];
+  return null;
+}
+// Files changed since `sha`: tracked changes plus untracked files (a new file is invisible to `git diff`).
+function changedFilesSince(cwd, sha) {
+  const r = spawnSync("git", ["diff", "--name-only", sha], { cwd, encoding: "utf8" });
+  const tracked = r.status === 0 ? r.stdout.split(/\r?\n/).filter(Boolean) : [];
+  return [...new Set([...tracked, ...untrackedFiles(cwd)])].filter((f) => !RUNTIME_PATHS.some((g) => globToRegex(g).test(f)) && !GATE_STATE_RE.test(f));
+}
+// The brief a subagent run was dispatched with: the first user message that is not system-marked.
+function firstPrompt(file) {
+  if (!file || !fs.existsSync(file)) return null;
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    if (!line.includes('"user"')) continue;
+    let o;
+    try {
+      o = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (o.type !== "user" || o.isMeta) continue;
+    const c = o.message && o.message.content;
+    const text = typeof c === "string" ? c : Array.isArray(c) ? c.filter((x) => x.type === "text").map((x) => x.text).join("\n") : "";
+    if (text.trim()) return text.slice(0, 6000);
+  }
   return null;
 }
 // Whether a report carrying the proof block was already delivered in this run, as a closing text or a hand-back.
@@ -2188,21 +2469,41 @@ async function runHook(event) {
       }
     }
 
-    // 2. checks weakened to pass (deleted tests, added skips): needs a start commit; a shared tree can
-    //    attribute another agent's change to this one, so this defaults to warn
-    const tpol = policyOf(roster, "tamperPolicy", "warn");
-    if (tpol !== "off") {
-      const runKey = "run-" + (payload.agent_id || type);
-      const rec = readHookRec(runKey);
-      if (rec && rec.head) {
-        const problems = checkTestTamper(ROOT, rec.head, roster, "", rec.tamperBase || null);
-        if (problems.length) {
-          logEvent("tamper_suspected", { agent: agent.name, agentId: payload.agent_id, problems, policy: tpol });
-          if (tpol === "enforce" && !payload.stop_hook_active) return block(`Checks appear to have been weakened: ${problems.join("; ")}. Restore them and fix the code instead.`);
+    const runKey = "run-" + (payload.agent_id || type);
+    const rec = readHookRec(runKey);
+
+    // 2. a second model checks a complex build (opt-in: the agent's verifier has "live": true). The headless path has
+    //    had this since the verifier was added; a live session had nothing but the agent's own word. A model checking
+    //    its own work shares its blind spots, so the reviewer should be another provider. It runs only when the run
+    //    changed at least verifier.minFiles files (default 3), since it costs a model call, and sends the run back
+    //    once on FAIL; an unavailable reviewer or a missing verdict fails open. In a shared tree the diff since the
+    //    run's start commit can include other agents' uncommitted work, which the reviewer is told.
+    const lv = agent.verifier && agent.verifier.provider && agent.verifier.live ? agent.verifier : null;
+    if (lv && rec && rec.head && !payload.stop_hook_active && fs.existsSync(PROVIDERS_PATH)) {
+      const changed = changedFilesSince(ROOT, rec.head);
+      const minFiles = Number(lv.minFiles) || 3;
+      if (changed.length >= minFiles) {
+        const task = firstPrompt(payload.agent_transcript_path) || "(the dispatch prompt is not in the transcript; judge the change against the Definition of done)";
+        const note = "\n\n(Live session: the working tree is shared, so the diff can include other agents' uncommitted work. Judge only what this task asked for.)";
+        const v = await runVerifier(agent, task + note, ROOT, rec.head, readJson(PROVIDERS_PATH), String(payload.last_assistant_message || ""));
+        logEvent("live_verifier", { agent: agent.name, agentId: payload.agent_id, verdict: v.verdict, files: changed.length });
+        if (v.verdict === "FAIL") {
+          return block(`A second model (${lv.provider}) reviewed this change against the task and your Definition of done and does not agree it is done:\n${v.reason}\nFix what it found, rerun your checks, and report again. If you are sure it is wrong, say exactly why in your report.`);
         }
-        deleteHookRec(runKey);
       }
     }
+
+    // 3. checks weakened to pass (deleted tests, added skips): needs a start commit; a shared tree can
+    //    attribute another agent's change to this one, so this defaults to warn
+    const tpol = policyOf(roster, "tamperPolicy", "warn");
+    if (tpol !== "off" && rec && rec.head) {
+      const problems = checkTestTamper(ROOT, rec.head, roster, "", rec.tamperBase || null);
+      if (problems.length) {
+        logEvent("tamper_suspected", { agent: agent.name, agentId: payload.agent_id, problems, policy: tpol });
+        if (tpol === "enforce" && !payload.stop_hook_active) return block(`Checks appear to have been weakened: ${problems.join("; ")}. Restore them and fix the code instead.`);
+      }
+    }
+    if (rec) deleteHookRec(runKey);
     return 0;
   }
   return 0;
@@ -3284,6 +3585,11 @@ if (cmd === "run-phase") {
   fs.rmSync(STOP_PATH, { force: true });
   logEvent("resumed");
   console.log("STOP cleared");
+} else if (cmd === "audit") {
+  const rep = auditProject();
+  if (rest.includes("--json")) console.log(JSON.stringify(rep, null, 2));
+  else printAudit(rep, rest.includes("--all"));
+  process.exit(rep.findings.some((f) => f.sev === 3) ? 1 : 0);
 } else if (cmd === "lint") {
   const findings = lintProject();
   for (const f of findings) console.log(`[${f.level}] ${f.msg}`);
