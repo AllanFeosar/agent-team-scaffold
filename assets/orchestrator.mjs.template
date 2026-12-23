@@ -1331,6 +1331,20 @@ function localCiLint() {
     const lines = fs.readFileSync(p, "utf8").split(/\r?\n/).filter((l) => !/^\s*#/.test(l) && /<[a-z][^<>\n]*>/i.test(l));
     if (lines.length) out.push({ level: "error", msg: `${at(f)} still has ${lines.length} placeholder line(s), e.g. "${lines[0].trim().slice(0, 80)}": fill them from the project's CI workflow` });
   }
+  // Docker Desktop on Windows runs every container in one WSL virtual machine; a per-run memory cap above that VM's
+  // memory (.wslconfig [wsl2] memory=) can never be reached, so the VM, not the cap, decides when a run dies.
+  const gb = (v) => {
+    const m = String(v || "").trim().match(/^(\d+(?:\.\d+)?)\s*([kmgt])?b?$/i);
+    if (!m) return null;
+    return Number(m[1]) * { k: 1 / 1048576, m: 1 / 1024, g: 1, t: 1024 }[(m[2] || "b").toLowerCase()] || Number(m[1]) / 1073741824;
+  };
+  const cap = c.limits && gb(c.limits.memory);
+  const wslFile = process.env.LOCAL_CI_WSLCONFIG || path.join(os.homedir(), ".wslconfig");
+  if (cap && fs.existsSync(wslFile)) {
+    const m = fs.readFileSync(wslFile, "utf8").match(/^\s*memory\s*=\s*(\S+)/im);
+    const vm = m && gb(m[1]);
+    if (vm && cap > vm) out.push({ level: "warn", msg: `${at("local-ci.json")}: limits.memory (${c.limits.memory}) is more than the ${m[1]} Docker Desktop's WSL machine has (${wslFile}): lower the cap or raise the WSL memory` });
+  }
   const hook = [".githooks/pre-push", ".git/hooks/pre-push"].map((f) => path.join(ROOT, f)).find((f) => fs.existsSync(f) && fs.readFileSync(f, "utf8").includes("local-ci.mjs"));
   if (!hook) out.push({ level: "info", msg: `local CI is set up but no pre-push hook runs \`local-ci.mjs verify\`: a push is not held back until its tree passed (assets/local-ci/githooks-pre-push.template)` });
   return out;

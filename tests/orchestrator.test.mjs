@@ -2294,3 +2294,13 @@ test("status shows the last local CI result and whether HEAD's tree passed; audi
   git(p.dir, "commit", "-qm", "next");
   assert.match(run(p, ["status"]).out, /HEAD's tree has NOT passed/);
 });
+
+test("lint: a local CI memory cap above the Docker Desktop WSL machine's memory is warned", () => {
+  const p = makeProject();
+  addLocalCi(p, { limits: { memory: "12g" } });
+  const wsl = path.join(p.home, ".wslconfig");
+  fs.writeFileSync(wsl, "[wsl2]\nmemory=8GB\nprocessors=4\n");
+  assert.match(run(p, ["lint"], { env: { LOCAL_CI_WSLCONFIG: wsl } }).out, /limits\.memory \(12g\) is more than the 8GB Docker Desktop's WSL machine has/);
+  addLocalCi(p, { limits: { memory: "6g" } });
+  assert.doesNotMatch(run(p, ["lint"], { env: { LOCAL_CI_WSLCONFIG: wsl } }).out, /limits\.memory/);
+});

@@ -21,7 +21,13 @@
   "keepDirs": ["node_modules"],
   "_keepDirs": "Dependency folder names (at any depth) kept in the <name>-lci-src volume between runs so installs are fast, e.g. node_modules, .venv, vendor. Everything else is replaced by the tested commit.",
 
+  "weights": { "quick": 1, "full": 2 },
+  "_weights": "How much of the machine each mode takes in the queue every local CI project on this PC shares. The machine's capacity is 2 by default, so two weight-1 runs share it and a weight-2 run has it alone. Default: a mode with a services step is 2, any other mode 1. Machine-wide settings (capacity, memoryFloorGb: a run waits while another runs and free RAM is below it, maxWaitMinutes: how long a run waits for a turn) live in ~/.agent-team/local-ci/machine.json, not here.",
+  "limits": { "cpus": "<optional, e.g. 4>", "memory": "<optional, e.g. 6g>" },
+  "_limits": "Optional hard caps for every container of a run (docker --cpus / --memory), so a run cannot freeze the PC even when it runs alone. A step killed by the memory cap is reported as out of memory. With Docker Desktop on Windows all containers share the WSL virtual machine's memory (.wslconfig): keep the cap under it. Delete the key to run uncapped.",
+
   "minFreeGb": 10,
+  "_minFreeGb": "Checked before the run starts and every minute while it runs; below it the run is stopped and reported instead of filling the disk.",
   "timeLimitMinutes": 230,
   "resultsDir": "<optional — default ~/.agent-team/local-ci/<name>: latest.txt, history.csv, queue.txt and runs/ live here, outside the checkout>",
   "schedule": { "time": "01:00", "mode": "full" }

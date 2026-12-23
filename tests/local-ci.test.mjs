@@ -33,7 +33,7 @@ function makeRepo({ config = {}, runScript = "#!/bin/bash\necho steps-v1\n" } = 
   fs.writeFileSync(path.join(dir, "app.txt"), "v1\n");
   git(dir, "add", "-A");
   git(dir, "commit", "-q", "-m", "init");
-  return { dir, results, dockerLog: path.join(results, "docker-calls.log"), lci };
+  return { dir, results, machine: path.join(results, "machine"), dockerLog: path.join(results, "docker-calls.log"), lci };
 }
 
 function lci(r, args = [], { steps = QUICK, env = {} } = {}) {
@@ -41,7 +41,7 @@ function lci(r, args = [], { steps = QUICK, env = {} } = {}) {
     cwd: r.dir,
     encoding: "utf8",
     timeout: 60000,
-    env: { ...process.env, LOCAL_CI_DOCKER: JSON.stringify(["node", FAKE_DOCKER]), FAKE_DOCKER_LOG: r.dockerLog, FAKE_STEPS: JSON.stringify(steps), LOCAL_CI_MIN_FREE_GB: "0", LOCAL_CI_NO_DOCKER_START: "1", ...env },
+    env: { ...process.env, LOCAL_CI_DOCKER: JSON.stringify(["node", FAKE_DOCKER]), FAKE_DOCKER_LOG: r.dockerLog, FAKE_STEPS: JSON.stringify(steps), LOCAL_CI_MIN_FREE_GB: "0", LOCAL_CI_NO_DOCKER_START: "1", LOCAL_CI_MACHINE_DIR: r.machine, LOCAL_CI_POLL_MS: "100", LOCAL_CI_FREE_MEM_GB: "64", ...env },
   });
   return { status: p.status, out: (p.stdout || "") + (p.stderr || "") };
 }
@@ -154,17 +154,6 @@ test("local CI verify: exit 1 until the ref's tree has passed, then 0; an amend 
   assert.equal(v().status, 0, "same tree, new commit");
 });
 
-test("local CI: one run at a time (exit 2), and a lock left by a dead process is taken over", () => {
-  const r = makeRepo();
-  fs.mkdirSync(r.results, { recursive: true });
-  fs.writeFileSync(path.join(r.results, "lock"), String(process.pid));
-  const busy = lci(r);
-  assert.equal(busy.status, 2);
-  assert.match(busy.out, /Another local CI run is in progress/);
-  fs.writeFileSync(path.join(r.results, "lock"), "999999");
-  assert.equal(lci(r).status, 0, "stale lock");
-});
-
 test("local CI --nightly: tests the queue in order, removes each ref that passed, keeps the ones that failed", () => {
   const r = makeRepo();
   const first = git(r.dir, "rev-parse", "HEAD").trim();
@@ -256,4 +245,121 @@ test("local CI templates: generic placeholders only, and the runner's step contr
   assert.match(run, /<install command/);
   const cfg = JSON.parse(fs.readFileSync(path.join(ASSETS, "local-ci.json.template"), "utf8"));
   assert.deepEqual(cfg.modes.full.slice(0, 2), ["@quick", "services"]);
+});
+
+// ---- the machine queue: heavy runs do not pile up ----
+// A ticket another process holds in the shared queue. `pid` must be alive for it to count.
+function ticket(r, { project = "other", mode = "full", weight = 2, state = "running", pid = process.pid, age = 1000 } = {}) {
+  const dir = path.join(r.machine, ".machine", "queue");
+  fs.mkdirSync(dir, { recursive: true });
+  const id = `${String(Date.now() - age).padStart(15, "0")}-${String(pid).padStart(7, "0")}-test`;
+  const file = path.join(dir, `${id}.json`);
+  fs.writeFileSync(file, JSON.stringify({ id, pid, project, repo: "/elsewhere", mode, ref: "HEAD", weight, state, since: new Date().toISOString() }));
+  return file;
+}
+const shortWait = { LOCAL_CI_MAX_WAIT_MINUTES: "0.02" }; // about a second
+
+test("machine queue: a heavy run elsewhere keeps this run waiting; it gives up as 'machine busy' (exit 1), or at once with --no-wait (exit 2)", () => {
+  const r = makeRepo();
+  ticket(r, { weight: 2 });
+  const res = lci(r, [], { env: shortWait });
+  assert.equal(res.status, 1);
+  assert.match(res.out, /waiting: the machine is full: other full \(weight 2 of 2, this run needs 1\)/);
+  assert.match(res.out, /FAIL: machine busy for 0\.02 minutes/);
+  assert.equal(history(r).pop().failed_steps, "machine-busy");
+  const now = lci(r, ["--no-wait"]);
+  assert.equal(now.status, 2);
+  assert.match(now.out, /BUSY: the machine is full.*Nothing was done \(--no-wait\)/);
+  assert.equal(history(r).length, 1, "--no-wait records nothing");
+});
+
+test("machine queue: two light runs share the machine; a heavy run (a mode with services) waits until it can run alone", () => {
+  const r = makeRepo();
+  ticket(r, { mode: "quick", weight: 1 });
+  assert.equal(lci(r).status, 0, "quick (1) + quick (1) fits a capacity of 2");
+  const heavy = lci(r, ["--mode", "full"], { steps: [...QUICK, ["integration", 0, VITEST_OK]], env: shortWait });
+  assert.equal(heavy.status, 1);
+  assert.match(heavy.out, /this run needs 2/);
+  const r2 = makeRepo({ config: { weights: { full: 1 } } });
+  ticket(r2, { mode: "quick", weight: 1 });
+  assert.equal(lci(r2, ["--mode", "full"], { steps: [...QUICK, ["integration", 0, VITEST_OK]] }).status, 0, "weights in local-ci.json override the default");
+});
+
+test("machine queue: first come, first served; a run of the same project never overlaps; tickets of dead processes are dropped", () => {
+  const r = makeRepo();
+  ticket(r, { project: "early", mode: "quick", weight: 1, state: "waiting", age: 60000 });
+  assert.match(lci(r, [], { env: shortWait }).out, /waiting: early \(quick\) is ahead in the queue/);
+  const r2 = makeRepo();
+  ticket(r2, { project: "demo", mode: "quick", weight: 1 });
+  assert.match(lci(r2, [], { env: shortWait }).out, /another run of this project \(quick of HEAD\) is in progress/);
+  const r3 = makeRepo();
+  const stale = ticket(r3, { pid: 999999 });
+  assert.equal(lci(r3).status, 0, "a ticket whose process is gone does not block");
+  assert.ok(!fs.existsSync(stale), "and it is cleaned up");
+  assert.deepEqual(fs.readdirSync(path.join(r3.machine, ".machine", "queue")), [], "this run's own ticket is released");
+});
+
+test("machine queue: a waiting run starts as soon as the run ahead of it ends, and the wait is reported", async () => {
+  const r = makeRepo();
+  const { spawn } = await import("node:child_process");
+  const holder = spawn("node", ["-e", "setTimeout(() => {}, 1500)"], { stdio: "ignore" });
+  ticket(r, { pid: holder.pid, weight: 2 });
+  const res = await new Promise((resolve) => {
+    const p = spawn("node", [path.join(r.lci, "local-ci.mjs")], { cwd: r.dir, env: { ...process.env, LOCAL_CI_DOCKER: JSON.stringify(["node", FAKE_DOCKER]), FAKE_DOCKER_LOG: r.dockerLog, FAKE_STEPS: JSON.stringify(QUICK), LOCAL_CI_MIN_FREE_GB: "0", LOCAL_CI_NO_DOCKER_START: "1", LOCAL_CI_MACHINE_DIR: r.machine, LOCAL_CI_POLL_MS: "100", LOCAL_CI_FREE_MEM_GB: "64" } });
+    let out = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.on("close", (status) => resolve({ status, out }));
+  });
+  assert.equal(res.status, 0, res.out);
+  assert.match(res.out, /waiting: the machine is full/);
+  assert.match(res.out, /waited \d+s for a turn/);
+  assert.match(fs.readFileSync(path.join(r.results, "latest.txt"), "utf8"), /waiting: the machine is full[\s\S]*PASS after/, "latest.txt keeps what happened while waiting");
+});
+
+test("machine queue: with another run going, a run waits while free memory is under the floor; alone it starts anyway", () => {
+  const r = makeRepo();
+  ticket(r, { mode: "quick", weight: 1 });
+  const low = lci(r, [], { env: { ...shortWait, LOCAL_CI_FREE_MEM_GB: "1", LOCAL_CI_MEMORY_FLOOR_GB: "4" } });
+  assert.match(low.out, /waiting: free memory is 1\.0 GB, under the 4 GB floor, while other runs/);
+  const alone = makeRepo();
+  assert.equal(lci(alone, [], { env: { LOCAL_CI_FREE_MEM_GB: "1", LOCAL_CI_MEMORY_FLOOR_GB: "4" } }).status, 0);
+});
+
+test("machine queue: a name belongs to one checkout, so two projects cannot share containers and results", () => {
+  const a = makeRepo();
+  const b = makeRepo({ config: { resultsDir: a.results } });
+  assert.equal(lci(a).status, 0);
+  const clash = lci({ ...b, machine: a.machine });
+  assert.equal(clash.status, 1);
+  assert.match(clash.out, /the name "demo" is already used by .*: give this project another "name"/);
+});
+
+test("limits: every container gets the CPU and memory caps; a step killed at the cap is reported as out of memory", () => {
+  const r = makeRepo({ config: { limits: { cpus: "2", memory: "3g" } } });
+  const res = lci(r, [], { steps: [["install", 0], ["lint", 0], ["typecheck", 137], ["unit", 0, VITEST_OK]] });
+  assert.equal(res.status, 1);
+  assert.match(res.out, /FAIL {2}typecheck \(1s, killed \(exit 137\): out of memory, limit 3g\)/);
+  const runs = calls(r).filter((a) => a[0] === "run");
+  assert.ok(runs.length >= 2 && runs.every((a) => a.join(" ").includes("--cpus 2 --memory 3g")), JSON.stringify(runs));
+  const none = makeRepo({ config: { limits: { cpus: "<optional, e.g. 4>", memory: "<optional, e.g. 6g>" } } });
+  lci(none);
+  assert.ok(!calls(none).some((a) => a.includes("--cpus") || a.includes("--memory")), "template placeholders are not caps");
+});
+
+test("disk watch: free space that drops below the floor during the run stops it and says so", () => {
+  const r = makeRepo();
+  const free = path.join(r.results, "free-gb.txt");
+  fs.writeFileSync(free, "100");
+  const res = lci(r, [], { env: { LOCAL_CI_FAKE_FREE_GB_FILE: free, LOCAL_CI_MIN_FREE_GB: "10", LOCAL_CI_WATCH_MS: "100", FAKE_SLEEP_MS: "1500", FAKE_WRITE_FILE: free, FAKE_WRITE_VALUE: "2" } });
+  assert.equal(res.status, 1, res.out);
+  assert.match(res.out, /note: stopped: free disk space fell below the floor during the run \(.* has 2\.0 GB free, needs 10 GB\)/);
+  assert.ok(calls(r).filter((a) => a[0] === "rm" && a.includes("demo-lci-run")).length >= 3, "the steps container was removed by the watch");
+});
+
+test("status shows the machine queue; schedule's stop time leaves room for the wait", () => {
+  const r = makeRepo();
+  ticket(r, { project: "other", mode: "full", weight: 2 });
+  const st = lci(r, ["status"]);
+  assert.match(st.out, /machine queue \(capacity 2, memory floor 4 GB, free now 64\.0 GB\):\n {2}running {2}other full \(weight 2\) of HEAD/);
+  if (process.platform === "win32") assert.match(lci(r, ["schedule", "--dry-run"]).out, /-ExecutionTimeLimit \(New-TimeSpan -Minutes 360\)/);
 });

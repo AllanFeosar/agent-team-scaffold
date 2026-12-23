@@ -19,8 +19,16 @@ retrofit (SKILL.md step 8) knows which template generation it is diffing against
     Jest, pytest and gotestsum are read; other runners take a pattern).
   - Only `<name>-lci-*` containers and volumes; the source volume keeps dependency folders so installs are fast. A
     `services` step starts a pinned Docker-in-Docker container running `ci-services.sh`, whose network the steps share.
-  - One run at a time (exit 2), refusal on low disk or when Docker does not start (it starts Docker Desktop on Windows
-    and macOS), a time limit, `latest.txt`, `history.csv` and per-step logs outside the checkout.
+  - **One queue for every project on the machine**, so heavy runs do not pile up: weighted slots (capacity 2 by
+    default; a mode with services weighs 2 and runs alone, other modes weigh 1 and can share), first come first
+    served, a memory floor while another run is going, and a separate wait limit so waiting does not eat the run's
+    time limit (`--no-wait` exits 2 instead). A run of the same project never overlaps another; a second checkout
+    with the same `name` is refused. Modelled on hosted CI concurrency groups, with weights so light work overlaps.
+  - Optional `limits` (`--cpus`, `--memory`) on every container, a step killed at the memory cap reported as out of
+    memory, and free disk watched during the run, not only at the start. `lint` warns when the memory cap exceeds
+    Docker Desktop's WSL machine.
+  - Refusal on low disk or when Docker does not start (it starts Docker Desktop on Windows and macOS), a time limit,
+    `latest.txt`, `history.csv` and per-step logs outside the checkout.
   - `--nightly` tests `queue.txt` in order and removes each ref that passed; `schedule` adds a Task Scheduler task on
     Windows (logged-on only, may wake the PC, not on battery, 4-hour stop) or prints the crontab line elsewhere.
   - `verify [ref]` exits 0 only if that ref's tree already passed. `githooks-pre-push.template` uses it to refuse a

@@ -5,7 +5,7 @@
 // ci-run.sh (the steps, mirroring the project's CI workflow) and ci-services.sh (databases and other services, only for
 // a mode that lists a "services" step). Node builtins only, no install step.
 //
-//   node .agent-team/local-ci/local-ci.mjs [--mode quick|full|<mode>] [--ref <commit|tree>] [--force] [--repo <path>]
+//   node .agent-team/local-ci/local-ci.mjs [--mode quick|full|<mode>] [--ref <commit|tree>] [--force] [--no-wait] [--repo <path>]
 //   node .agent-team/local-ci/local-ci.mjs --nightly            test the queue (results/queue.txt) in order, else HEAD
 //   node .agent-team/local-ci/local-ci.mjs verify [ref] [--mode m]   exit 0 if that ref's tree already passed
 //   node .agent-team/local-ci/local-ci.mjs status               the last result and recent history
@@ -21,8 +21,10 @@
 //   that silently ran zero tests must not read as green.
 // - It creates and removes only containers and volumes named <name>-lci-*. The source volume (<name>-lci-src) is kept so
 //   dependency folders (keepDirs) survive between runs and installs are fast.
-// - One run at a time (a lock file); it refuses to start with too little free disk or when Docker does not come up.
-// Exit codes: 0 pass (or already passed), 1 fail or refused, 2 another run holds the lock.
+// - Every project's runs on this machine share one queue: a heavy mode (one with services) runs alone, two light ones
+//   can share the machine, and a run waits while memory is short. A run of the same project never overlaps another.
+//   Free disk is checked at the start and watched during the run; per-container CPU and memory caps are optional.
+// Exit codes: 0 pass (or already passed), 1 fail or refused, 2 busy and --no-wait was given.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -45,7 +47,7 @@ const DOCKER = (() => {
 // Arguments and configuration
 // ---------------------------------------------------------------------------------------------------------------------
 function parseArgs(argv) {
-  const a = { cmd: "run", mode: null, ref: null, repo: null, force: false, nightly: false, time: null, remove: false, dryRun: false };
+  const a = { cmd: "run", mode: null, ref: null, repo: null, force: false, nightly: false, time: null, remove: false, dryRun: false, noWait: false };
   const rest = [...argv];
   if (rest[0] && !rest[0].startsWith("-")) a.cmd = rest.shift();
   if (!["run", "verify", "status", "schedule"].includes(a.cmd)) throw new Error(`unknown command "${a.cmd}" (run, verify, status, schedule)`);
@@ -64,6 +66,7 @@ function parseArgs(argv) {
     else if (k === "--nightly") a.nightly = true;
     else if (k === "--remove") a.remove = true;
     else if (k === "--dry-run") a.dryRun = true;
+    else if (k === "--no-wait") a.noWait = true;
     else if (a.cmd === "verify" && !a.ref && !k.startsWith("-")) a.ref = k;
     else throw new Error(`unknown argument "${k}"`);
   }
@@ -91,7 +94,7 @@ function loadConfig(text, where) {
     throw new Error(`${where} is not valid JSON (${e.message})`);
   }
   const problems = [];
-  if (!NAME_RE.test(String(c.name || ""))) problems.push(`"name" must be lowercase letters, digits, '.', '_' or '-' (it prefixes every container and volume)`);
+  if (!NAME_RE.test(String(c.name || "")) || c.name === "machine.json") problems.push(`"name" must be lowercase letters, digits, '.', '_' or '-' (it prefixes every container and volume)`);
   if (!c.image || PLACEHOLDER_RE.test(c.image)) problems.push(`"image" is missing or still a placeholder`);
   if (!c.modes || typeof c.modes !== "object" || !Object.keys(c.modes).length) problems.push(`"modes" must name at least one mode and the steps it must produce`);
   for (const [m, steps] of Object.entries(c.modes || {})) if (!Array.isArray(steps) || !steps.length) problems.push(`mode "${m}" has no steps`);
@@ -108,9 +111,162 @@ function loadConfig(text, where) {
     keepDirs: Array.isArray(c.keepDirs) ? c.keepDirs.filter((d) => /^[\w.-]+$/.test(d)) : ["node_modules"],
     minFreeGb: Number(process.env.LOCAL_CI_MIN_FREE_GB ?? c.minFreeGb ?? 10),
     timeLimitMinutes: Number(c.timeLimitMinutes || 230),
-    resultsDir: path.resolve(home(c.resultsDir) || path.join(os.homedir(), ".agent-team", "local-ci", c.name)),
+    resultsDir: path.resolve(home(c.resultsDir) || path.join(MACHINE_DIR, c.name)),
     schedule: c.schedule || {},
+    // How much of the machine a mode takes (see the machine queue below). Default: a mode that starts services is heavy
+    // (2), any other mode is light (1).
+    weights: c.weights && typeof c.weights === "object" ? c.weights : {},
+    // Hard caps for every container of a run (docker --cpus / --memory), so one run cannot starve the PC even alone.
+    limits: { cpus: realValue(c.limits && c.limits.cpus), memory: realValue(c.limits && c.limits.memory) },
   };
+}
+// A value still holding a template placeholder ("<optional, e.g. 4>") counts as unset.
+function realValue(v) {
+  return v === undefined || v === null || v === "" || PLACEHOLDER_RE.test(String(v)) ? null : String(v);
+}
+const limitArgs = (cfg) => [...(cfg.limits.cpus ? ["--cpus", cfg.limits.cpus] : []), ...(cfg.limits.memory ? ["--memory", cfg.limits.memory] : [])];
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The machine queue: every project's runs on this machine share one queue, so heavy runs do not pile up.
+// ---------------------------------------------------------------------------------------------------------------------
+// What CI systems do (GitLab resource groups, GitHub concurrency groups, Buildkite concurrency limits): a limit on how
+// many jobs of a kind run at once, and a first-come-first-served queue in front of it. Here the limit is weighted: the
+// machine has a capacity (default 2), each run takes its mode's weight (a mode with services 2, others 1), so two light
+// runs share the machine and a heavy run has it to itself. Memory is checked too (GitLab's runner proposal: CPU
+// overload only slows jobs, running out of memory fails them): a run waits while another local CI run is going and free
+// RAM is under memoryFloorGb. Waiting does not eat the run's time limit; it has its own (maxWaitMinutes).
+// Machine settings: ~/.agent-team/local-ci/machine.json { "capacity": 2, "memoryFloorGb": 4, "maxWaitMinutes": 120 }.
+const MACHINE_DIR = path.resolve(process.env.LOCAL_CI_MACHINE_DIR || path.join(os.homedir(), ".agent-team", "local-ci"));
+function machineSettings() {
+  let m = {};
+  try {
+    m = JSON.parse(fs.readFileSync(path.join(MACHINE_DIR, "machine.json"), "utf8"));
+  } catch {
+    m = {};
+  }
+  const num = (env, v, d) => (process.env[env] !== undefined ? Number(process.env[env]) : Number.isFinite(Number(v)) && v !== null && v !== undefined ? Number(v) : d);
+  return {
+    capacity: Math.max(1, num("LOCAL_CI_CAPACITY", m.capacity, 2)),
+    memoryFloorGb: num("LOCAL_CI_MEMORY_FLOOR_GB", m.memoryFloorGb, 4),
+    maxWaitMinutes: num("LOCAL_CI_MAX_WAIT_MINUTES", m.maxWaitMinutes, 120),
+    pollMs: num("LOCAL_CI_POLL_MS", m.pollMs, 5000),
+  };
+}
+function modeWeight(cfg, mode, capacity) {
+  const w = cfg.weights[mode] !== undefined ? Number(cfg.weights[mode]) : (expandMode(cfg, mode) || []).includes("services") ? 2 : 1;
+  return Math.min(Math.max(1, Number.isFinite(w) ? w : 1), capacity); // a weight above capacity would wait forever
+}
+const freeMemGb = () => (process.env.LOCAL_CI_FREE_MEM_GB !== undefined ? Number(process.env.LOCAL_CI_FREE_MEM_GB) : os.freemem() / 1024 ** 3);
+const pidAlive = (pid) => {
+  try {
+    return pid > 0 && process.kill(pid, 0);
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+};
+// Shared state sits in .machine/, which no project name can be (a name starts with a letter or digit).
+const queueDir = () => path.join(MACHINE_DIR, ".machine", "queue");
+function readTickets() {
+  const dir = queueDir();
+  const out = [];
+  for (const f of fs.existsSync(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith(".json")).sort() : []) {
+    const file = path.join(dir, f);
+    let t;
+    try {
+      t = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue; // half-written: the next poll reads it
+    }
+    if (!pidAlive(Number(t.pid))) {
+      fs.rmSync(file, { force: true }); // its process is gone (killed, crashed, PC restarted)
+      continue;
+    }
+    out.push({ ...t, file });
+  }
+  return out;
+}
+// A short mutex around "may I start?" so two runs deciding at the same moment cannot both take the last slot.
+async function withQueueMutex(fn) {
+  const m = path.join(MACHINE_DIR, ".machine", "queue.mutex");
+  for (let i = 0; i < 400; i++) {
+    try {
+      fs.writeFileSync(m, String(process.pid), { flag: "wx" });
+      try {
+        return fn();
+      } finally {
+        fs.rmSync(m, { force: true });
+      }
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      try {
+        const st = fs.statSync(m);
+        if (Date.now() - st.mtimeMs > 30000) fs.rmSync(m, { force: true }); // left by a killed process
+      } catch {
+        /* gone already */
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  throw new Error("could not take the machine queue mutex");
+}
+// Why `mine` cannot start now, or null when it can.
+function blockedBy(mine, tickets, ms) {
+  const others = tickets.filter((t) => t.id !== mine.id);
+  const running = others.filter((t) => t.state === "running");
+  const same = running.find((t) => t.project === mine.project);
+  if (same) return `another run of this project (${same.mode} of ${same.ref}) is in progress`;
+  const ahead = others.find((t) => t.state === "waiting" && t.id < mine.id);
+  if (ahead) return `${ahead.project} (${ahead.mode}) is ahead in the queue`;
+  const used = running.reduce((s, t) => s + Number(t.weight || 1), 0);
+  if (used + mine.weight > ms.capacity) return `the machine is full: ${running.map((t) => `${t.project} ${t.mode}`).join(", ")} (weight ${used} of ${ms.capacity}, this run needs ${mine.weight})`;
+  if (running.length && freeMemGb() < ms.memoryFloorGb) return `free memory is ${freeMemGb().toFixed(1)} GB, under the ${ms.memoryFloorGb} GB floor, while ${running.map((t) => t.project).join(", ")} runs`;
+  return null;
+}
+// Waits for a turn. Returns { ticket, waitedS } once admitted, or { busy: reason } when it gave up (or must not wait).
+async function admit({ project, repo, mode, ref, weight, wait, say }) {
+  const ms = machineSettings();
+  fs.mkdirSync(queueDir(), { recursive: true });
+  const id = `${String(Date.now()).padStart(15, "0")}-${String(process.pid).padStart(7, "0")}-${Math.random().toString(36).slice(2, 6)}`;
+  const file = path.join(queueDir(), `${id}.json`);
+  const ticket = { id, pid: process.pid, project, repo, mode, ref, weight, state: "waiting", since: new Date().toISOString() };
+  fs.writeFileSync(file, JSON.stringify(ticket));
+  const started = Date.now();
+  let lastReason = null;
+  for (;;) {
+    const reason = await withQueueMutex(() => {
+      const why = blockedBy(ticket, readTickets(), ms);
+      if (!why) {
+        ticket.state = "running";
+        ticket.startedAt = new Date().toISOString();
+        fs.writeFileSync(file, JSON.stringify(ticket));
+      }
+      return why;
+    });
+    if (!reason) return { ticket: { ...ticket, file }, waitedS: Math.round((Date.now() - started) / 1000) };
+    if (!wait || Date.now() - started >= ms.maxWaitMinutes * 60000) {
+      fs.rmSync(file, { force: true });
+      return { busy: reason };
+    }
+    if (reason !== lastReason) say(`waiting: ${reason}`);
+    lastReason = reason;
+    await new Promise((r) => setTimeout(r, ms.pollMs));
+  }
+}
+const releaseTicket = (t) => t && fs.rmSync(t.file, { force: true });
+
+// A `name` belongs to one checkout: two projects with the same name would share containers, volumes and results.
+function claimName(name, repo) {
+  const dir = path.join(MACHINE_DIR, ".machine", "names");
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, name);
+  const norm = (p) => path.resolve(p).toLowerCase();
+  if (fs.existsSync(f)) {
+    const owner = fs.readFileSync(f, "utf8").trim();
+    if (owner && norm(owner) !== norm(repo) && fs.existsSync(owner)) {
+      throw new Error(`the name "${name}" is already used by ${owner}: give this project another "name" in local-ci.json, or delete ${f} if that checkout moved here`);
+    }
+  }
+  fs.writeFileSync(f, repo);
 }
 
 // "@quick" inside a mode's list means "every step of quick, here".
@@ -165,7 +321,7 @@ function testTotals(text, spec = "auto") {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Docker, disk, lock
+// Docker and disk
 // ---------------------------------------------------------------------------------------------------------------------
 function docker(args, log, seconds) {
   return new Promise((resolve) => {
@@ -245,8 +401,9 @@ function lowDisk(cfg) {
   const out = [];
   for (const p of [cfg.resultsDir, ...dockerDataPaths()]) {
     try {
-      const s = fs.statfsSync(p);
-      const free = (s.bavail * s.bsize) / 1024 ** 3;
+      const fake = process.env.LOCAL_CI_FAKE_FREE_GB_FILE; // tests: free space read from a file, so it can change mid-run
+      const s = fake ? null : fs.statfsSync(p);
+      const free = fake ? Number(fs.readFileSync(fake, "utf8")) : (s.bavail * s.bsize) / 1024 ** 3;
       if (free < cfg.minFreeGb) out.push(`${p} has ${free.toFixed(1)} GB free, needs ${cfg.minFreeGb} GB`);
     } catch {
       /* cannot tell: do not refuse on it */
@@ -255,29 +412,6 @@ function lowDisk(cfg) {
   return out;
 }
 
-// One run at a time. The lock file holds the pid; a lock left by a process that no longer exists is taken over.
-function takeLock(file) {
-  for (let i = 0; i < 2; i++) {
-    try {
-      const fd = fs.openSync(file, "wx");
-      fs.writeSync(fd, String(process.pid));
-      fs.closeSync(fd);
-      return true;
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      const pid = Number(fs.readFileSync(file, "utf8").trim());
-      let alive = false;
-      try {
-        alive = pid > 0 && process.kill(pid, 0);
-      } catch (err) {
-        alive = err.code === "EPERM";
-      }
-      if (alive) return false;
-      fs.rmSync(file, { force: true });
-    }
-  }
-  return false;
-}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Results: latest.txt (this run, line by line), history.csv (one row per run), runs/<time>-<tree>-<mode>/ (logs)
@@ -344,13 +478,16 @@ function makeRunner(repo, host, mode, opts) {
   const latest = path.join(R, "latest.txt");
   const historyFile = path.join(R, "history.csv");
   const names = { run: `${host.name}-lci-run`, svc: `${host.name}-lci-services`, svcVol: `${host.name}-lci-services`, src: `${host.name}-lci-src` };
-  const deadline = Date.now() + host.timeLimitMinutes * 60000;
+  // The time limit counts from the moment a run is admitted, not while it waits in the machine queue.
+  let deadline = Date.now() + host.timeLimitMinutes * 60000;
   const left = () => Math.max(1, Math.floor((deadline - Date.now()) / 1000));
   const report = [];
+  // latest.txt belongs to the run that holds this project's turn: a run still waiting must not overwrite it.
+  let mayWriteLatest = false;
   const say = (line) => {
     console.log(line);
     report.push(line);
-    fs.writeFileSync(latest, report.join("\n") + "\n");
+    if (mayWriteLatest) fs.writeFileSync(latest, report.join("\n") + "\n");
   };
   const removeLeftovers = async () => {
     await docker(["rm", "-f", names.run], null, 120);
@@ -395,6 +532,29 @@ function makeRunner(repo, host, mode, opts) {
         return true;
       }
     }
+    const turn = await admit({ project: host.name, repo, mode, ref, weight: modeWeight(cfg, mode, machineSettings().capacity), wait: !opts.noWait, say });
+    if (turn.busy) {
+      mayWriteLatest = true;
+      if (opts.noWait) {
+        say(`BUSY: ${turn.busy}. Nothing was done (--no-wait).`);
+        return "busy";
+      }
+      say(`FAIL: machine busy for ${machineSettings().maxWaitMinutes} minutes: ${turn.busy}`);
+      row("FAIL", 0, none, ["machine-busy"]);
+      return false;
+    }
+    mayWriteLatest = true;
+    fs.writeFileSync(latest, report.join("\n") + "\n"); // what was said while waiting, now that this run owns the turn
+    if (turn.waitedS) say(`waited ${turn.waitedS}s for a turn`);
+    deadline = Date.now() + host.timeLimitMinutes * 60000;
+    try {
+      return await runAdmitted({ ref, commit, tree, from, cfg, expected, none, row });
+    } finally {
+      releaseTicket(turn.ticket);
+    }
+  }
+
+  async function runAdmitted({ ref, commit, tree, from, cfg, expected, none, row }) {
     const start = Date.now();
     const low = lowDisk(host);
     if (low.length) {
@@ -414,6 +574,18 @@ function makeRunner(repo, host, mode, opts) {
     const usesServices = expected.includes("services");
     const done = {};
     const notes = [];
+    // Free disk is watched for the whole run, not only at the start: a parallel job (or this one) can fill the disk.
+    // Below the floor the run is stopped (its containers removed) and reported, instead of filling the disk.
+    let diskStop = null;
+    const watch = setInterval(() => {
+      if (diskStop) return;
+      const lowNow = lowDisk(host);
+      if (!lowNow.length) return;
+      diskStop = `stopped: free disk space fell below the floor during the run (${lowNow.join("; ")})`;
+      docker(["rm", "-f", names.run], null, 120);
+      docker(["rm", "-f", "-v", names.svc], null, 120);
+    }, Number(process.env.LOCAL_CI_WATCH_MS || 60000));
+    const caps = limitArgs(cfg);
     try {
       await removeLeftovers();
       for (const [rel, file, needed] of [[RUN_REL, "ci-run.sh", true], [SERVICES_REL, "ci-services.sh", usesServices]]) {
@@ -427,7 +599,7 @@ function makeRunner(repo, host, mode, opts) {
       if (git(repo, ["archive", "--format=tar", "-o", path.join(work, "src.tar"), from]) === null) throw new Error("git archive failed");
 
       const mounts = ["-v", `${names.src}:/src`, "-v", `${work}:/ci:ro`, "-v", `${run}:/out`];
-      const base = ["run", "--rm", "--name", names.run, ...mounts];
+      const base = ["run", "--rm", "--name", names.run, ...caps, ...mounts];
       const rc = await docker([...base, cfg.image, "bash", "-c", PREP, "prep", ...cfg.keepDirs], path.join(run, "source.log"), left());
       done.source = { rc, seconds: 0 };
       if (rc !== 0) throw new Error("could not put the source into the volume (the image needs bash, find and tar)");
@@ -437,7 +609,7 @@ function makeRunner(repo, host, mode, opts) {
         if (!cfg.servicesImage) throw new Error(`mode "${mode}" has a services step but ${CONFIG_REL} names no servicesImage`);
         const clock = Date.now();
         const log = path.join(run, "services.log");
-        let s = await docker(["run", "-d", "--privileged", "--name", names.svc, "-e", "DOCKER_TLS_CERTDIR=", "-v", `${names.svcVol}:/var/lib/docker`, "-v", `${names.src}:/src`, "-v", `${work}:/ci:ro`, cfg.servicesImage, "dockerd", "--host=unix:///var/run/docker.sock"], log, left());
+        let s = await docker(["run", "-d", "--privileged", "--name", names.svc, ...caps, "-e", "DOCKER_TLS_CERTDIR=", "-v", `${names.svcVol}:/var/lib/docker`, "-v", `${names.src}:/src`, "-v", `${work}:/ci:ro`, cfg.servicesImage, "dockerd", "--host=unix:///var/run/docker.sock"], log, left());
         if (s === 0) s = await docker(["exec", names.svc, "sh", "/ci/ci-services.sh"], log, left());
         done.services = { rc: s, seconds: Math.round((Date.now() - clock) / 1000) };
         network = ["--network", `container:${names.svc}`];
@@ -445,11 +617,14 @@ function makeRunner(repo, host, mode, opts) {
       const main = await docker([...base, ...network, cfg.image, "bash", "/ci/ci-run.sh", mode], path.join(run, "container.log"), left());
       if (main === 124) notes.push(`Stopped at the ${host.timeLimitMinutes} minute limit.`);
       if (main === 127) notes.push("the docker command could not be started");
+      if (main === 137 && !diskStop) notes.push(`the steps container was killed (exit 137): out of memory${cfg.limits.memory ? ` (limit ${cfg.limits.memory})` : ""}`);
     } catch (e) {
       notes.push(e.message);
     } finally {
+      clearInterval(watch);
       await removeLeftovers();
     }
+    if (diskStop) notes.push(diskStop);
 
     const tsv = path.join(run, "steps.tsv");
     if (fs.existsSync(tsv)) {
@@ -469,12 +644,12 @@ function makeRunner(repo, host, mode, opts) {
         continue;
       }
       let status = step.rc === 0 ? "PASS" : "FAIL";
-      let extra = "";
+      let extra = step.rc === 137 ? `, killed (exit 137): out of memory${cfg.limits.memory ? `, limit ${cfg.limits.memory}` : ""}` : "";
       if (testStep(n)) {
         const logFile = path.join(run, `${n}.log`);
         const t = testTotals(fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "", cfg.testTotals);
         for (const k of ["passed", "failed", "skipped"]) totals[k] += t[k];
-        extra = `, tests: ${t.passed} passed, ${t.failed} failed, ${t.skipped} skipped`;
+        extra += `, tests: ${t.passed} passed, ${t.failed} failed, ${t.skipped} skipped`;
         if (!t.lines) {
           status = "FAIL";
           extra = ", no test totals in the log";
@@ -512,29 +687,30 @@ function hostConfig(repo) {
 async function cmdRun(a, repo, host) {
   const mode = a.mode || host.defaultMode;
   fs.mkdirSync(path.join(host.resultsDir, "work"), { recursive: true });
-  const lock = path.join(host.resultsDir, "lock");
-  if (!takeLock(lock)) {
-    console.log("Another local CI run is in progress; nothing was done.");
-    return 2;
-  }
-  const release = () => fs.rmSync(lock, { force: true });
-  process.on("exit", release);
+  claimName(host.name, repo);
+  // A ticket left behind is harmless (its pid is dead, so the next reader drops it), but exit cleanly on Ctrl+C.
   for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => process.exit(1));
   const r = makeRunner(repo, host, mode, a);
   let ok = true;
+  let busy = false;
   try {
     r.say(`Local CI is running (started ${isoLocal()}). No PASS below means it has not passed.`);
     const queue = path.join(host.resultsDir, "queue.txt");
     const queued = a.nightly && !a.ref && fs.existsSync(queue) ? fs.readFileSync(queue, "utf8").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#")) : [];
     if (queued.length) {
-      const until = Date.now() + host.timeLimitMinutes * 60000;
+      const until = Date.now() + (host.timeLimitMinutes + machineSettings().maxWaitMinutes) * 60000;
       for (const item of queued) {
         if (Date.now() >= until) {
           r.say(`FAIL: time limit reached, '${item}' stays in the queue`);
           ok = false;
           break;
         }
-        if (await r.testRef(item)) {
+        const res = await r.testRef(item);
+        if (res === "busy") {
+          busy = true;
+          break;
+        }
+        if (res === true) {
           // Read the file again, so lines added during the run are kept; remove the first matching line only.
           let removed = false;
           const keep = fs.readFileSync(queue, "utf8").split(/\r?\n/).filter((l) => (!removed && l.trim() === item ? !(removed = true) : true));
@@ -542,15 +718,15 @@ async function cmdRun(a, repo, host) {
         } else ok = false;
       }
     } else {
-      ok = await r.testRef(a.ref || "HEAD");
+      const res = await r.testRef(a.ref || "HEAD");
+      busy = res === "busy";
+      ok = res === true;
     }
   } catch (e) {
     r.say(`FAIL: ${e.message}`);
     ok = false;
-  } finally {
-    release();
   }
-  return ok ? 0 : 1;
+  return busy ? 2 : ok ? 0 : 1;
 }
 
 function cmdVerify(a, repo, host) {
@@ -578,12 +754,18 @@ function cmdStatus(host) {
     console.log("\nrecent runs:");
     for (const r of rows) console.log(`  ${r.time}  ${r.result.padEnd(4)}  ${r.mode.padEnd(6)} ${r.tree.slice(0, 8)}  ${r.seconds}s  ${r.passed} passed, ${r.failed} failed${r.failed_steps ? `  (${r.failed_steps})` : ""}`);
   }
+  const ms = machineSettings();
+  const tickets = readTickets();
+  console.log(`\nmachine queue (capacity ${ms.capacity}, memory floor ${ms.memoryFloorGb} GB, free now ${freeMemGb().toFixed(1)} GB):`);
+  if (!tickets.length) console.log("  idle");
+  for (const t of tickets) console.log(`  ${t.state === "running" ? "running" : "waiting"}  ${t.project} ${t.mode} (weight ${t.weight}) of ${t.ref}, since ${t.startedAt || t.since}`);
   console.log(`\nresults: ${host.resultsDir}`);
   return 0;
 }
 
 // A nightly run. Windows: a Task Scheduler task that runs only while the user is logged on, may wake the PC, does not
-// start on battery, skips a missed night, and stops after 4 hours (the time limit is set 10 minutes under that). Other
+// start on battery, skips a missed night, and is stopped after the run's time limit plus the longest wait for a turn in
+// the machine queue (so a night when another project runs first still finishes and writes its results). Other
 // systems: the crontab line to add, printed rather than written, because a crontab is the user's own file.
 function cmdSchedule(a, repo, host) {
   const mode = a.mode || host.schedule.mode || (host.modes.full ? "full" : host.defaultMode);
@@ -600,7 +782,7 @@ function cmdSchedule(a, repo, host) {
       : [
           `$a = New-ScheduledTaskAction -Execute ${sq(process.execPath)} -Argument ${sq(arg)} -WorkingDirectory ${sq(repo)}`,
           `$t = New-ScheduledTaskTrigger -Daily -At ${sq(time)}`,
-          `$s = New-ScheduledTaskSettingsSet -WakeToRun -DisallowStartIfOnBatteries -StopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 4) -MultipleInstances IgnoreNew`,
+          `$s = New-ScheduledTaskSettingsSet -WakeToRun -DisallowStartIfOnBatteries -StopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes ${Math.ceil(host.timeLimitMinutes + machineSettings().maxWaitMinutes + 10)}) -MultipleInstances IgnoreNew`,
           `$p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive`,
           `Register-ScheduledTask -TaskName ${sq(task)} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null`,
         ].join("; ");

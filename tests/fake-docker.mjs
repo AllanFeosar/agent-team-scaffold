@@ -7,7 +7,7 @@
 //   exec ... ci-services.sh   exit FAKE_SERVICES_RC (default 0)
 //   run ... /ci/ci-run.sh m   acts out FAKE_STEPS, a JSON list of [name, exitCode, logText], in the /out folder:
 //                             one log per step and one steps.tsv line each; copies /ci/ci-run.sh to /out/ci-run.seen;
-//                             sleeps FAKE_SLEEP_MS first; exits FAKE_RUN_RC (default 0)
+//                             writes FAKE_WRITE_VALUE to FAKE_WRITE_FILE, then sleeps FAKE_SLEEP_MS; exits FAKE_RUN_RC
 import fs from "node:fs";
 import path from "node:path";
 
@@ -30,6 +30,7 @@ if (sub === "run") {
     process.exit(Number(process.env.FAKE_PREP_RC || 0));
   }
   if (argv.includes("/ci/ci-run.sh")) {
+    if (process.env.FAKE_WRITE_FILE) fs.writeFileSync(process.env.FAKE_WRITE_FILE, process.env.FAKE_WRITE_VALUE || "");
     if (process.env.FAKE_SLEEP_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_SLEEP_MS)));
     const out = mounts["/out"];
     fs.copyFileSync(path.join(mounts["/ci"], "ci-run.sh"), path.join(out, "ci-run.seen"));

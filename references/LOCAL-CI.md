@@ -57,14 +57,44 @@ node .agent-team/local-ci/local-ci.mjs status                # last result and r
 node .agent-team/local-ci/local-ci.mjs schedule [--time 01:00] [--mode full] [--remove] [--dry-run]
 ```
 
-Exit codes: 0 pass (or already passed), 1 fail or refused, 2 another run holds the lock. A tree that passed a mode is
-not run again; a mode that runs every step of another (full runs every quick step) counts for it. It refuses to start
+Exit codes: 0 pass (or already passed), 1 fail or refused, 2 busy and `--no-wait` was given. A tree that passed a mode
+is not run again; a mode that runs every step of another (full runs every quick step) counts for it. It refuses to start
 with less than `minFreeGb` free (results folder and Docker's disk) or when Docker does not start within 5 minutes
 (it starts Docker Desktop on Windows and macOS; on Linux the daemon is a service it does not start).
 
+## Several projects on one machine
+
+Every project's runs on the machine share **one queue** (`~/.agent-team/local-ci/.machine/`), so heavy runs do not pile
+up and slow each other into their time limits. It follows what hosted CI systems do (GitLab resource groups, GitHub
+Actions concurrency groups, Buildkite concurrency limits: a limit per kind of job, and a first-come-first-served queue in
+front of it), with weights so light work still overlaps:
+
+- **Weighted slots.** The machine has a capacity (default 2). Each run takes its mode's weight (`weights` in
+  local-ci.json; default 2 for a mode with a `services` step, else 1). Two quick runs share the machine; a full run
+  waits until it can run alone, and nothing joins it while it runs.
+- **First come, first served.** A run never jumps an older waiting run, so a stream of quick runs cannot starve a full
+  one. A run of the same project never overlaps another.
+- **Memory floor.** While another local CI run is going, a run waits while free RAM is under `memoryFloorGb` (default
+  4). CPU contention only slows jobs, so it is not a reason to wait; running out of memory fails them, so it is.
+- **Waiting is not running.** The time limit starts when the run is admitted; the wait has its own limit
+  (`maxWaitMinutes`, default 120), after which the run fails as "machine busy" (a nightly ref stays queued). `--no-wait`
+  returns exit 2 at once instead, for scripts that must not block. `status` shows what runs and what waits.
+- **Hard caps.** `limits` in local-ci.json (`cpus`, `memory`) are passed to every container as `--cpus` / `--memory`,
+  so a run cannot freeze the PC even alone; a step killed at the memory cap is reported as out of memory. On Windows,
+  Docker Desktop runs every container in one WSL machine: keep the cap under its `memory=` in `.wslconfig` (`lint`
+  warns when it is not).
+- **Disk watched during the run.** Free space is checked every minute, not only at the start; below `minFreeGb` the run
+  is stopped (its containers removed) and reported, instead of filling the disk.
+- **One name, one checkout.** A second checkout using the same `name` is refused, since it would share containers,
+  volumes and results.
+
+Machine settings go in `~/.agent-team/local-ci/machine.json`: `{ "capacity": 2, "memoryFloorGb": 4, "maxWaitMinutes": 120 }`.
+Raise `capacity` on a big machine; set it to 1 to run every job alone.
+
 `schedule` adds a nightly run: on Windows a Task Scheduler task that runs only while the user is logged on, may wake the
-PC, does not start on battery and stops after 4 hours (`timeLimitMinutes` defaults to 230 so results are still
-written); elsewhere it prints the crontab line to add. The nightly run tests `queue.txt` in order, removes each ref that
+PC, does not start on battery, and is stopped after the time limit plus the longest wait for a turn (so a night when
+another project runs first still finishes); elsewhere it prints the crontab line to add. Two projects scheduled for the
+same minute do not collide: one runs, the other waits its turn. The nightly run tests `queue.txt` in order, removes each ref that
 passes and keeps the ones that fail; with an empty queue it tests HEAD.
 
 ## How it fits the agent system
