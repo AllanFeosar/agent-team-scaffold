@@ -353,10 +353,15 @@ orchestrator itself).
 When the project has a hosted CI workflow, offer to run its job locally, in
 throwaway containers, against a committed tree, so a failure is found before
 the push. Copy [assets/local-ci/local-ci.mjs.template](assets/local-ci/local-ci.mjs.template)
-as-is to `.agent-team/local-ci/local-ci.mjs`, then fill `local-ci.json`,
-`ci-run.sh` and (only for a mode with services) `ci-services.sh` from the
-templates beside it **by reading the workflow file**: the same steps, env and
-pinned images, never a guess. Offer the pre-push hook
+as-is to `.agent-team/local-ci/local-ci.mjs` and run
+`node .agent-team/local-ci/local-ci.mjs init`: it writes `local-ci.json`,
+`ci-run.sh` and (when the job has services) `ci-services.sh` **from the
+workflow file**: the job's run steps, env and services, its image from the
+setup actions or `container:`, pinned by digest. It skips checkout, cache,
+upload and deploy steps and says so; a secret or an expression with no local
+value is left as a placeholder. Read its report and the files, fill the
+placeholders, and change what it got wrong; with no workflow it sets up the
+stack's usual checks. (Filling the templates by hand still works.) Offer the pre-push hook
 ([assets/local-ci/githooks-pre-push.template](assets/local-ci/githooks-pre-push.template))
 and the matching AGENTS.md risk row. The folder is sealed like a gate config;
 `lint` reports placeholders and unpinned images. Then run the quick mode once

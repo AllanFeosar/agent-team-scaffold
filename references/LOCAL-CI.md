@@ -21,7 +21,52 @@ Results live outside the checkout (default `~/.agent-team/local-ci/<name>/`): `l
 `history.csv` (one row per run), `queue.txt` (refs for the nightly run) and `runs/<time>-<tree>-<mode>/` (one log per
 step). Nothing the runner does dirties the working tree.
 
-## Fitting it to a project
+## Setting it up: `init`
+
+```
+node .agent-team/local-ci/local-ci.mjs init [--job [file:]job] [--force] [--dry-run] [--no-pin]
+```
+
+`init` writes `local-ci.json`, `ci-run.sh` and (when the job has services) `ci-services.sh` by translating the project's
+own workflow, the source of truth, rather than guessing:
+
+- **Which job.** Of the jobs in `.github/workflows/*.yml` that run commands, the one most like "the checks of a push":
+  triggered by push or pull_request, running tests, not deploying, not Windows/macOS-only. The report names the others;
+  `--job` picks one (`--job ci.yml:test`).
+- **Image.** The job's `container:`, else the setup actions (setup-node, setup-python, setup-go, setup-java, setup-ruby,
+  setup-php, rust-toolchain, setup-bun) and their versions (`node-version: 20.x` → `node:20-bookworm`; a version file
+  such as `go.mod` or `.nvmrc` is read). A second language becomes a setup step to fill in. With Docker running, every
+  image is pulled once and **pinned by digest**; `--no-pin` skips that.
+- **Steps.** Every `run:` step, in order, with its `working-directory`, step env and `shell: bash` (pipefail), as a
+  bash function run with `set -e`, like the hosted runner. The first install step stops the run if it fails. The
+  matrix runs one combination (the first of each list) and the report says so.
+- **Services.** `services:` become `docker run` lines in `ci-services.sh` with their ports, env and health checks;
+  `servicesImage` is `docker:dind`. A job in a container reaches services by name; here they are on localhost, and
+  the env is rewritten to match.
+- **Env and expressions.** The workflow, job and step env come along. `${{ matrix.x }}` takes the chosen value;
+  `${{ secrets.X }}` and `${{ vars.X }}` become `$X` plus an `export X='<secret X: ...>'` placeholder (the file is
+  committed: a dev-only value, never the real one); any other expression with no local meaning becomes a placeholder.
+  The runner refuses to start while a value placeholder is left, and `lint` reports every placeholder.
+- **Skipped, and reported.** `actions/checkout` (the runner puts the commit in /src), caches (`keepDirs` and
+  `/src/.lci-cache` do that), artifact uploads, coverage uploads, and anything that deploys or publishes. Another
+  `uses:` action is skipped with a note to redo what it does in `ci-run.sh` if the checks need it.
+- **Modes and tests.** `ci` is the whole job (with `services` first when it has services) and the default; `quick` is
+  the install and static checks, when there are any. `testSteps` gets each test step whose runner's summary the runner
+  can count (pytest, Jest, Vitest, Mocha, Bun, `node --test`, `go test`, which runs with `-v` for this, gotestsum,
+  cargo). A test step with an unknown runner is named in the report: add it with a `testTotals` pattern.
+- **No workflow.** The stack decides: package.json scripts with the lockfile's package manager, pyproject /
+  requirements with uv, poetry or pip and pytest, go.mod, Cargo.toml, composer.json.
+
+It never writes over existing files without `--force`; `--dry-run` prints the files instead. `local-ci.json` records the
+workflow file and its hash (`source`); `lint` warns when the workflow has changed since, so the two do not drift
+apart unnoticed. What init writes is a first draft, made the same way every time: read it, fill the placeholders, run
+it, and compare with a hosted run of the same commit. Then seal.
+
+What it does not try to do: emulate GitHub Actions. Tools that do (`act`) run every action in a runner image of many
+GB and still differ from the hosted VM; translating only the `run:` steps keeps the local job small, readable and
+editable, and the actions it cannot translate are listed instead of guessed.
+
+## Fitting it to a project by hand
 
 Read the project's CI workflow first; the local copy must run the same job, not a guess at it.
 

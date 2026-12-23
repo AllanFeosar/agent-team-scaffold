@@ -3,6 +3,35 @@
 Generated projects record the version they were scaffolded from in `.agent-team/scaffold-version`, so a
 retrofit (SKILL.md step 8) knows which template generation it is diffing against.
 
+## 1.14.0 — 2026-12-23
+
+### Added
+- **Local CI: `init` writes the per-project files from the project's own CI workflow.** `node
+  .agent-team/local-ci/local-ci.mjs init` reads `.github/workflows/*.yml` (with a small built-in YAML reader, no
+  dependency), picks the job most like "the checks of a push" (`--job` to choose), and writes `local-ci.json`,
+  `ci-run.sh` and, when the job has services, `ci-services.sh`:
+  - the image from the job's `container:` or its setup actions and versions (version files such as `.nvmrc` and
+    `go.mod` are read), each image pinned by digest when Docker is running;
+  - every `run:` step in order, with its working directory, env and shell, run with `set -e` like the hosted runner;
+    the matrix's first combination; services with their ports, env and health checks (a container job's service
+    names become localhost);
+  - checkout, cache, artifact and coverage uploads and deploy/publish steps skipped and listed; a secret, variable
+    or expression with no local value left as a placeholder;
+  - modes `ci` (the whole job, the default) and `quick` (install and static checks), test steps whose summaries
+    can be counted, dependency folders and package caches kept between runs.
+  With no workflow it sets up the stack's usual checks (Node with npm/pnpm/yarn/bun, Python with uv/poetry/pip and
+  pytest, Go, Rust, PHP). It never writes over existing files without `--force`; `--dry-run` prints them.
+- **Local CI refuses an unfilled value.** A `ci-run.sh` or `ci-services.sh` line that still holds a secret, variable
+  or expression placeholder fails the run before it starts, instead of running with a made-up value.
+- **Lint: the workflow changed since local CI was generated from it.** `init` records the workflow file and its hash
+  in `local-ci.json` (`source`); `orchestrator.mjs lint` warns when the file changed or is gone. The audit
+  suggestion for a project with a hosted workflow now points at `init`.
+- **Test totals for more runners:** `go test -v` (each test's result line), cargo, Mocha, Bun and `node --test`.
+
+### Fixed
+- **Local CI: `pytest -q` was "no test totals".** Its summary (`2 passed in 0.01s`) has no `=====` frame, so a
+  passing pytest step failed the run. Found by running a generated setup on Docker.
+
 ## 1.13.1 — 2026-12-23
 
 ### Fixed

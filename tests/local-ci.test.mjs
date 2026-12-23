@@ -394,3 +394,305 @@ test("Docker Desktop is found beside the docker CLI, wherever it is installed, a
   fs.writeFileSync(path.join(pf, "Docker", "Docker", "Docker Desktop.exe"), "");
   assert.equal(findDockerDesktop([], pf), path.resolve(pf, "Docker", "Docker", "Docker Desktop.exe"));
 });
+
+// ---- init: the per-project files written from the project's CI workflow, or from its stack ----
+function initRepo(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lci-init-"));
+  const results = fs.mkdtempSync(path.join(os.tmpdir(), "lci-results-"));
+  git(dir, "init", "-q", "-b", "main");
+  git(dir, "config", "user.email", "t@example.com");
+  git(dir, "config", "user.name", "t");
+  git(dir, "config", "core.autocrlf", "false");
+  const l = path.join(dir, ".agent-team", "local-ci");
+  fs.mkdirSync(l, { recursive: true });
+  fs.copyFileSync(path.join(ASSETS, "local-ci.mjs.template"), path.join(l, "local-ci.mjs"));
+  for (const [rel, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), text);
+  }
+  return { dir, results, machine: path.join(results, "machine"), dockerLog: path.join(results, "docker-calls.log"), lci: l };
+}
+async function runnerModule() {
+  const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "lci-mod-")), "local-ci.mjs");
+  fs.copyFileSync(path.join(ASSETS, "local-ci.mjs.template"), tmp);
+  return import(pathToFileURL(tmp).href);
+}
+const readLci = (r, f) => fs.readFileSync(path.join(r.lci, f), "utf8");
+const lciJson = (r) => JSON.parse(readLci(r, "local-ci.json"));
+
+const NODE_WORKFLOW = `name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+env:
+  NODE_ENV: test   # a comment
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20.x, 22.x]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/app
+      API_KEY: \${{ secrets.API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: \${{ matrix.node }}
+          cache: npm
+      - uses: actions/cache@v4
+        with: { path: ~/.npm, key: npm }
+      - run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Unit tests
+        run: |
+          echo "# not a comment"
+          npm test
+      - name: Build
+        run: npm run build
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - run: npx vercel deploy --prod
+`;
+
+test("parseYaml: the YAML of CI workflows (nested maps, lists of maps, block and flow scalars, quotes, comments)", async () => {
+  const { parseYaml } = await runnerModule();
+  const y = parseYaml(NODE_WORKFLOW);
+  assert.deepEqual(y.on.push.branches, ["main"]);
+  assert.equal(y.on.pull_request, null);
+  assert.equal(y.env.NODE_ENV, "test");
+  assert.deepEqual(y.jobs.test.strategy.matrix.node, ["20.x", "22.x"]);
+  assert.equal(y.jobs.test.services.postgres.options, "--health-cmd pg_isready --health-interval 10s");
+  assert.deepEqual(y.jobs.test.services.postgres.ports, ["5432:5432"]);
+  assert.equal(y.jobs.test.steps[0].uses, "actions/checkout@v4");
+  assert.deepEqual(y.jobs.test.steps[1].with, { "node-version": "${{ matrix.node }}", cache: "npm" });
+  assert.deepEqual(y.jobs.test.steps[2].with, { path: "~/.npm", key: "npm" });
+  assert.equal(y.jobs.test.steps[5].run, 'echo "# not a comment"\nnpm test\n');
+  assert.equal(y.jobs.deploy.needs, "test");
+  const q = parseYaml(`a: "x: y # not a comment"\nb: 'it''s'\nc: |-\n  one\n\n  two\nd:\n- p\n- q: 1\n  r: [1, "2, 3", {s: t}]\ne: >\n  folded\n  line\nf: plain\n  continued\n`);
+  assert.equal(q.a, "x: y # not a comment");
+  assert.equal(q.b, "it's");
+  assert.equal(q.c, "one\n\ntwo");
+  assert.deepEqual(q.d, ["p", { q: "1", r: ["1", "2, 3", { s: "t" }] }]);
+  assert.equal(q.e, "folded line\n");
+  assert.equal(q.f, "plain continued");
+});
+
+test("init from a workflow: the job that runs the checks, its steps, env, services and image pinned by digest; a secret is a placeholder the runner refuses", () => {
+  const r = initRepo({ ".github/workflows/ci.yml": NODE_WORKFLOW, "package.json": JSON.stringify({ scripts: { lint: "eslint .", test: "vitest run", build: "vite build" } }) });
+  const res = lci(r, ["init"]);
+  assert.equal(res.status, 0, res.out);
+  assert.match(res.out, /from \.github\/workflows\/ci\.yml, job "test"/);
+  assert.match(res.out, /other jobs {3}ci\.yml:deploy \(choose one with --job\)/);
+  assert.match(res.out, /skipped {6}actions\/checkout \(the runner puts the tested commit in \/src\); actions\/cache \(keepDirs/);
+  assert.match(res.out, /local CI runs one \(node: 20\.x \(first of 20\.x, 22\.x\)\)/);
+  const c = lciJson(r);
+  assert.match(c.image, /^node:20-bookworm@sha256:[0-9a-f]{64}$/);
+  assert.match(c.servicesImage, /^docker:dind@sha256:[0-9a-f]{64}$/);
+  assert.deepEqual(c.modes, { ci: ["services", "install", "lint", "unit-tests", "build"], quick: ["install", "lint"] });
+  assert.equal(c.defaultMode, "ci");
+  assert.deepEqual(c.testSteps, ["unit-tests"]);
+  assert.deepEqual(c.keepDirs, ["node_modules", ".lci-cache"]);
+  assert.equal(c.source.workflow, ".github/workflows/ci.yml");
+  assert.match(c.source.sha256, /^[0-9a-f]{64}$/);
+  const run = readLci(r, "ci-run.sh");
+  assert.match(run, /export NODE_ENV='test'\nexport DATABASE_URL='postgresql:\/\/postgres:postgres@localhost:5432\/app'/);
+  assert.match(run, /export API_KEY='<secret API_KEY: a dev-only value, never the real one>'/);
+  assert.doesNotMatch(run, /API_KEY="\$\{API_KEY\}"/);
+  assert.match(run, /s_unit_tests\(\) \{\nset -e\necho "# not a comment"\nnpm test\n\}/);
+  assert.match(run, /want install && \{ step install '\.' s_install \|\| exit 1; \}/);
+  assert.doesNotMatch(run, /vercel/);
+  const svc = readLci(r, "ci-services.sh");
+  assert.match(svc, /docker run -d \\\n {2}--name postgres \\\n {2}-p 5432:5432 \\\n {2}-e POSTGRES_PASSWORD='postgres' \\\n {2}--health-cmd pg_isready --health-interval 10s \\\n {2}postgres:16@sha256:[0-9a-f]{64} \|\| exit 1/);
+  assert.match(svc, /for c in postgres; do healthy "\$c" \|\| exit 1; done/);
+  // The runner refuses a value that is still a placeholder, before it takes a turn or touches Docker.
+  git(r.dir, "add", "-A");
+  git(r.dir, "commit", "-qm", "local ci");
+  const cfg = { ...c, resultsDir: r.results };
+  fs.writeFileSync(path.join(r.lci, "local-ci.json"), JSON.stringify(cfg));
+  git(r.dir, "commit", "-qam", "results dir");
+  const refused = lci(r, ["--mode", "quick"]);
+  assert.equal(refused.status, 1);
+  assert.match(refused.out, /FAIL: \.agent-team\/local-ci\/ci-run\.sh still has a value to fill in: export API_KEY=/);
+  assert.ok(!calls(r).some((x) => x[0] === "run"));
+  fs.writeFileSync(path.join(r.lci, "ci-run.sh"), run.replace(/<secret API_KEY[^>]*>/, "dev-key"));
+  git(r.dir, "commit", "-qam", "dev key");
+  const ok = lci(r, ["--mode", "quick"], { steps: [["install", 0], ["lint", 0]] });
+  assert.equal(ok.status, 0, ok.out);
+});
+
+test("init: a job in a container reaches services by name, so they become localhost; deploy steps, uploads and unknown expressions are reported", () => {
+  const wf = `on: [push]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    container: python:3.12-bookworm
+    services:
+      db:
+        image: postgres:16
+        ports: ["5432"]
+    defaults:
+      run:
+        working-directory: api
+    env:
+      DATABASE_URL: postgres://u:p@db:5432/t
+      TOKEN: \${{ vars.TOKEN }}
+      SHA: \${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -r requirements.txt
+      - run: ruff check .
+      - run: pytest -q
+      - uses: codecov/codecov-action@v4
+      - name: Publish
+        run: ./scripts/release.sh
+`;
+  const r = initRepo({ ".github/workflows/checks.yaml": wf, "api/requirements.txt": "pytest\n" });
+  const res = lci(r, ["init", "--no-pin"]);
+  assert.equal(res.status, 0, res.out);
+  const c = lciJson(r);
+  assert.equal(c.image, "python:3.12-bookworm");
+  assert.match(res.out, /image {8}python:3\.12-bookworm {2}\(from the job's container\)/);
+  assert.deepEqual(c.modes.ci, ["services", "install", "ruff-check", "pytest-q"]);
+  assert.deepEqual(c.testSteps, ["pytest-q"]);
+  const run = readLci(r, "ci-run.sh");
+  assert.match(run, /export DATABASE_URL='postgres:\/\/u:p@localhost:5432\/t'/);
+  assert.match(run, /export TOKEN='<variable TOKEN: its value for a local run>'/);
+  assert.match(run, /export SHA='<github\.sha: no local value>'/);
+  assert.match(run, /export PIP_CACHE_DIR='\/src\/\.lci-cache\/pip'/, "the container image's language gets its package cache");
+  assert.deepEqual(c.keepDirs, [".venv", ".lci-cache"]);
+  assert.match(run, /step pytest-q 'api' s_pytest_q/);
+  assert.match(readLci(r, "ci-services.sh"), /-p 5432:5432/);
+  assert.match(res.out, /codecov\/codecov-action \(uploads to a hosted service\)/);
+  assert.match(res.out, /"Publish" \(deploys or publishes: not a check\)/);
+  assert.match(res.out, /reaches services by name \(db\); here they are on localhost/);
+  assert.match(res.out, /to fill {6}2 placeholder\(s\)/);
+});
+
+test("init: setup-go with go-version-file picks the image from go.mod; go test runs with -v so its tests can be counted", async () => {
+  const wf = "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-go@v5\n        with:\n          go-version-file: go.mod\n      - run: go vet ./...\n      - run: go test -race ./...\n";
+  const r = initRepo({ ".github/workflows/go.yml": wf, "go.mod": "module example.com/x\n\ngo 1.22\n" });
+  const res = lci(r, ["init", "--no-pin"]);
+  assert.equal(res.status, 0, res.out);
+  const c = lciJson(r);
+  assert.equal(c.image, "golang:1.22-bookworm");
+  assert.deepEqual(c.testSteps, ["go-test-race"]);
+  assert.match(readLci(r, "ci-run.sh"), /\ngo test -v -race \.\/\.\.\.\n/);
+  assert.match(readLci(r, "ci-run.sh"), /export GOMODCACHE='\/src\/\.lci-cache\/go\/mod'/);
+  const { testTotals } = await runnerModule();
+  const t = testTotals("=== RUN   TestA\n--- PASS: TestA (0.00s)\n    --- PASS: TestA/sub (0.00s)\n--- FAIL: TestB (0.01s)\n--- SKIP: TestC (0.00s)\nFAIL\n");
+  assert.deepEqual([t.passed, t.failed, t.skipped], [2, 1, 1]);
+});
+
+test("init with no workflow: the stack decides (pnpm with its scripts; uv and pytest); nothing it cannot detect", () => {
+  const n = initRepo({ "package.json": JSON.stringify({ engines: { node: ">=18" }, scripts: { lint: "eslint .", typecheck: "tsc --noEmit", test: "jest", build: "tsc" } }), "pnpm-lock.yaml": "", ".nvmrc": "v20.11.0\n" });
+  const a = lci(n, ["init", "--no-pin"]);
+  assert.equal(a.status, 0, a.out);
+  assert.match(a.out, /from the project's stack: Node \(pnpm-lock\.yaml, pnpm\)/);
+  const c = lciJson(n);
+  assert.equal(c.image, "node:20.11.0-bookworm");
+  assert.deepEqual(c.modes, { ci: ["install", "lint", "typecheck", "unit", "build"], quick: ["install", "lint", "typecheck"] });
+  assert.deepEqual(c.testSteps, ["unit"]);
+  assert.equal(c.source, undefined);
+  assert.match(readLci(n, "ci-run.sh"), /corepack enable && pnpm install --frozen-lockfile/);
+  assert.ok(!fs.existsSync(path.join(n.lci, "ci-services.sh")));
+
+  const p = initRepo({ "pyproject.toml": "[project]\nname='x'\n[tool.ruff]\n", "uv.lock": "", ".python-version": "3.11\n" });
+  assert.equal(lci(p, ["init", "--no-pin"]).status, 0);
+  assert.equal(lciJson(p).image, "python:3.11-bookworm");
+  assert.match(readLci(p, "ci-run.sh"), /pip install uv && uv sync --frozen[\s\S]*uv run ruff check \.[\s\S]*uv run pytest -q/);
+  assert.deepEqual(lciJson(p).keepDirs, [".venv", ".lci-cache"]);
+
+  const none = initRepo({ "README.md": "x\n" });
+  const z = lci(none, ["init"]);
+  assert.equal(z.status, 1);
+  assert.match(z.out, /no workflow job that runs commands and no stack it knows/);
+});
+
+test("init never writes over existing files without --force; --dry-run writes nothing; --job chooses the job", () => {
+  const r = initRepo({ ".github/workflows/ci.yml": NODE_WORKFLOW });
+  const dry = lci(r, ["init", "--dry-run"]);
+  assert.equal(dry.status, 0, dry.out);
+  assert.match(dry.out, /----- \.agent-team\/local-ci\/ci-run\.sh/);
+  assert.match(dry.out, /\(dry run: nothing written\)/);
+  assert.ok(!fs.existsSync(path.join(r.lci, "local-ci.json")));
+  assert.equal(lci(r, ["init", "--no-pin"]).status, 0);
+  fs.appendFileSync(path.join(r.lci, "ci-run.sh"), "# my edit\n");
+  const again = lci(r, ["init", "--no-pin"]);
+  assert.equal(again.status, 1);
+  assert.match(again.out, /already there\. Nothing was changed; use --force/);
+  assert.match(readLci(r, "ci-run.sh"), /# my edit/);
+  const forced = lci(r, ["init", "--no-pin", "--force", "--job", "ci.yml:deploy"]);
+  assert.equal(forced.status, 1, "the deploy job's only step is skipped, so there is nothing to run");
+  assert.match(forced.out, /job "deploy" has no step to run locally/);
+  assert.match(lci(r, ["init", "--force", "--job", "nope"]).out, /no job "nope" that runs commands \(jobs: ci\.yml:test, ci\.yml:deploy\)/);
+  assert.equal(lci(r, ["init", "--no-pin", "--force", "--job", "test"]).status, 0);
+  assert.doesNotMatch(readLci(r, "ci-run.sh"), /# my edit/);
+});
+
+test("init: the generated ci-run.sh really runs in bash: each step's exit code, the first failing command fails a step, heredocs survive, modes pick steps", { skip: spawnSync("bash", ["-c", "true"]).status !== 0 }, () => {
+  const wf = `on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: hello
+        run: echo hello > hello.txt
+      - name: stops
+        run: |
+          false
+          echo after > after.txt
+      - name: here
+        run: |
+          cat > doc.txt <<'EOF'
+          line one
+            indented
+          EOF
+      - name: lint
+        run: echo lint
+      - name: pipes
+        shell: bash
+        run: false | true
+`;
+  const r = initRepo({ ".github/workflows/ci.yml": wf });
+  assert.equal(lci(r, ["init", "--no-pin"]).status, 0);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "lci-bash-"));
+  fs.mkdirSync(path.join(work, "src"));
+  fs.mkdirSync(path.join(work, "out"));
+  const script = readLci(r, "ci-run.sh").replace("cd /src || exit 9", 'ROOT=$PWD; cd "$ROOT/src" || exit 9').replace(/\/out\//g, "$ROOT/out/");
+  fs.writeFileSync(path.join(work, "ci-run.sh"), script);
+  const res = spawnSync("bash", ["ci-run.sh", "ci"], { cwd: work, encoding: "utf8" });
+  const tsv = fs.readFileSync(path.join(work, "out", "steps.tsv"), "utf8").trim().split("\n").map((l) => l.split("\t").slice(0, 2).join("="));
+  assert.deepEqual(tsv, ["hello=0", "stops=1", "here=0", "lint=0", "pipes=1"], res.stdout + res.stderr);
+  assert.ok(!fs.existsSync(path.join(work, "src", "after.txt")));
+  assert.equal(fs.readFileSync(path.join(work, "src", "doc.txt"), "utf8").replace(/\r/g, ""), "line one\n  indented\n");
+  fs.rmSync(path.join(work, "out", "steps.tsv"));
+  spawnSync("bash", ["ci-run.sh", "quick"], { cwd: work, encoding: "utf8" });
+  assert.deepEqual(fs.readFileSync(path.join(work, "out", "steps.tsv"), "utf8").trim().split("\n").map((l) => l.split("\t")[0]), ["lint"]);
+});
+
+test("test totals: cargo, mocha, bun and node --test summaries", async () => {
+  const { testTotals } = await runnerModule();
+  const pick = (t) => [t.passed, t.failed, t.skipped];
+  assert.deepEqual(pick(testTotals("test result: ok. 12 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.01s")), [12, 1, 2]);
+  assert.deepEqual(pick(testTotals("\n  40 passing (2s)\n  3 pending\n  1 failing\n")), [40, 1, 3]);
+  assert.deepEqual(pick(testTotals(" 30 pass\n 2 skip\n 0 fail\n Ran 32 tests across 4 files. [1.2s]\n")), [30, 0, 2]);
+  assert.deepEqual(pick(testTotals("ℹ tests 191\nℹ pass 190\nℹ fail 0\nℹ skipped 1\n")), [190, 0, 1]);
+  assert.deepEqual(pick(testTotals("# pass 5\n# fail 1\n")), [5, 1, 0]);
+  assert.deepEqual(pick(testTotals("..s.                [100%]\n3 passed, 1 skipped in 0.04s\n")), [3, 0, 1], "pytest -q has no ===== frame");
+});

@@ -1345,6 +1345,15 @@ function localCiLint() {
     const vm = m && gb(m[1]);
     if (vm && cap > vm) out.push({ level: "warn", msg: `${at("local-ci.json")}: limits.memory (${c.limits.memory}) is more than the ${m[1]} Docker Desktop's WSL machine has (${wslFile}): lower the cap or raise the WSL memory` });
   }
+  // `local-ci.mjs init` records the workflow it translated and that file's hash: a workflow changed since then means
+  // ci-run.sh may no longer test what the hosted CI tests.
+  const src = c.source && typeof c.source === "object" && typeof c.source.workflow === "string" ? c.source : null;
+  if (src && src.sha256) {
+    const wf = path.join(ROOT, src.workflow);
+    const now = fs.existsSync(wf) ? crypto.createHash("sha256").update(fs.readFileSync(wf, "utf8").replace(/\r\n/g, "\n")).digest("hex") : null;
+    if (!now) out.push({ level: "warn", msg: `${at("local-ci.json")}: local CI was generated from ${src.workflow}, which is gone: point "source" at the workflow that runs the checks now, or remove it` });
+    else if (now !== src.sha256) out.push({ level: "warn", msg: `${src.workflow} changed since local CI was generated from it (job "${src.job}"): bring ci-run.sh${c.servicesImage ? " and ci-services.sh" : ""} in step with it, then set source.sha256 in local-ci.json to ${now} (or run \`local-ci.mjs init --force\` and re-apply your edits)` });
+  }
   const hook = [".githooks/pre-push", ".git/hooks/pre-push"].map((f) => path.join(ROOT, f)).find((f) => fs.existsSync(f) && fs.readFileSync(f, "utf8").includes("local-ci.mjs"));
   if (!hook) out.push({ level: "info", msg: `local CI is set up but no pre-push hook runs \`local-ci.mjs verify\`: a push is not held back until its tree passed (assets/local-ci/githooks-pre-push.template)` });
   return out;
@@ -1600,7 +1609,7 @@ function auditProject() {
   // A hosted CI workflow with no local twin: every failure is found after a push, and every fix is another push.
   const wf = path.join(ROOT, ".github", "workflows");
   if (!localCiConfig() && fs.existsSync(wf) && fs.readdirSync(wf).some((x) => /\.ya?ml$/.test(x))) {
-    add(1, "setup", ".github/workflows/", "CI runs only on the hosted service: a failure shows up after the push, and each fix costs another push and another hosted run", "set up local CI from the scaffold's assets/local-ci/ (ci-run.sh mirrors the workflow's job) and the pre-push hook that requires a pass");
+    add(1, "setup", ".github/workflows/", "CI runs only on the hosted service: a failure shows up after the push, and each fix costs another push and another hosted run", "set up local CI: copy the scaffold's assets/local-ci/local-ci.mjs.template to .agent-team/local-ci/local-ci.mjs and run `node .agent-team/local-ci/local-ci.mjs init`, which writes ci-run.sh from the workflow's job; then add the pre-push hook that requires a pass");
   }
   findings.sort((x, y) => y.sev - x.sev || AUDIT_AREAS.indexOf(x.area) - AUDIT_AREAS.indexOf(y.area));
   return { findings, risky };

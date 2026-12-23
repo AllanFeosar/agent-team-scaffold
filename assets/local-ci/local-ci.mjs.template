@@ -10,6 +10,8 @@
 //   node .agent-team/local-ci/local-ci.mjs verify [ref] [--mode m]   exit 0 if that ref's tree already passed
 //   node .agent-team/local-ci/local-ci.mjs status               the last result and recent history
 //   node .agent-team/local-ci/local-ci.mjs schedule [--time 01:00] [--mode m] [--remove] [--dry-run]
+//   node .agent-team/local-ci/local-ci.mjs init [--job [file:]job] [--force] [--dry-run] [--no-pin]
+//                                       write local-ci.json, ci-run.sh, ci-services.sh from the CI workflow (or stack)
 //
 // What it guarantees:
 // - It tests a commit (`git archive`), never uncommitted files, and never changes the checkout.
@@ -29,6 +31,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -47,10 +50,10 @@ const DOCKER = (() => {
 // Arguments and configuration
 // ---------------------------------------------------------------------------------------------------------------------
 function parseArgs(argv) {
-  const a = { cmd: "run", mode: null, ref: null, repo: null, force: false, nightly: false, time: null, remove: false, dryRun: false, noWait: false };
+  const a = { cmd: "run", mode: null, ref: null, repo: null, force: false, nightly: false, time: null, remove: false, dryRun: false, noWait: false, job: null, noPin: false };
   const rest = [...argv];
   if (rest[0] && !rest[0].startsWith("-")) a.cmd = rest.shift();
-  if (!["run", "verify", "status", "schedule"].includes(a.cmd)) throw new Error(`unknown command "${a.cmd}" (run, verify, status, schedule)`);
+  if (!["run", "verify", "status", "schedule", "init"].includes(a.cmd)) throw new Error(`unknown command "${a.cmd}" (run, verify, status, schedule, init)`);
   const value = (k) => {
     const v = rest.shift();
     if (v === undefined || v.startsWith("--")) throw new Error(`${k} needs a value`);
@@ -67,6 +70,8 @@ function parseArgs(argv) {
     else if (k === "--remove") a.remove = true;
     else if (k === "--dry-run") a.dryRun = true;
     else if (k === "--no-wait") a.noWait = true;
+    else if (k === "--job") a.job = value(k);
+    else if (k === "--no-pin") a.noPin = true;
     else if (a.cmd === "verify" && !a.ref && !k.startsWith("-")) a.ref = k;
     else throw new Error(`unknown argument "${k}"`);
   }
@@ -86,6 +91,9 @@ const fileAt = (repo, rev, rel) => git(repo, ["show", `${rev}:${rel}`]);
 
 const NAME_RE = /^[a-z0-9][a-z0-9_.-]{0,40}$/;
 const PLACEHOLDER_RE = /<[a-z][^<>\n]*>/i;
+// The value placeholders init writes (a secret, a variable, an expression with no local value). A command placeholder
+// fails in bash by itself; a value one would run with a made-up value, so the runner refuses it.
+const UNFILLED_RE = /<(?:secret|variable) [\w-]+:|: no (?:local )?value>/;
 function loadConfig(text, where) {
   let c;
   try {
@@ -291,12 +299,20 @@ const AUTO_TOTALS = [
   { line: "\\bTests\\s+(\\d.*)\\(\\d+\\)\\s*$", count: "(\\d+) (passed|failed|skipped|todo)" },
   // Jest: "Tests:       1 failed, 2 skipped, 40 passed, 43 total"
   { line: "^\\s*Tests:\\s+(.*)$", count: "(\\d+) (passed|failed|skipped|todo|pending)" },
-  // pytest: "===== 40 passed, 2 skipped in 3.21s ====="
-  { line: "^=+ (.*\\d+ (?:passed|failed|errors?|skipped).*) in [\\d.]+s", count: "(\\d+) (passed|failed|skipped|errors?|xfailed|xpassed|deselected)" },
+  // pytest: "===== 40 passed, 2 skipped in 3.21s =====", and with -q just "40 passed, 2 skipped in 3.21s"
+  { line: "^(?:=+ )?(\\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected)\\b.*) in [\\d.]+s", count: "(\\d+) (passed|failed|skipped|errors?|xfailed|xpassed|deselected)" },
   // Go (`go test -json` summarised by gotestsum): "DONE 120 tests, 3 skipped, 1 failure in 4.2s"
   { line: "^DONE (\\d+ tests?.*) in ", count: "(\\d+) (tests?|skipped|failures?|errors?)" },
+  // go test -v (no summary line, so each test's result line counts once): "--- PASS: TestParse (0.00s)"
+  { line: "^\\s*--- (PASS|FAIL|SKIP): ", count: "()(PASS|FAIL|SKIP)" },
+  // cargo test: "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out"
+  { line: "^test result: \\w+\\. (.*)$", count: "(\\d+) (passed|failed|ignored)" },
+  // node --test (spec or TAP reporter): "ℹ pass 190", "# fail 0"
+  { line: "^(?:ℹ|#) ((?:pass|fail|skipped|todo) \\d+)\\s*$", count: "(?=\\w+ (\\d+))(pass|fail|skipped|todo)" },
+  // Mocha: "  12 passing (2s)", "  1 failing", "  2 pending"; Bun: " 12 pass", " 0 fail"
+  { line: "^\\s*(\\d+ (?:passing|failing|pending|pass|fail|skip|todo))\\b", count: "(\\d+) (passing|failing|pending|pass|fail|skip|todo)" },
 ];
-const KIND = { passed: "passed", xpassed: "passed", failed: "failed", error: "failed", errors: "failed", failure: "failed", failures: "failed", skipped: "skipped", todo: "skipped", pending: "skipped", xfailed: "skipped", deselected: null, test: "total", tests: "total" };
+const KIND = { passed: "passed", xpassed: "passed", failed: "failed", error: "failed", errors: "failed", failure: "failed", failures: "failed", skipped: "skipped", todo: "skipped", pending: "skipped", xfailed: "skipped", deselected: null, pass: "passed", passing: "passed", fail: "failed", failing: "failed", skip: "skipped", ignored: "skipped", test: "total", tests: "total" };
 function testTotals(text, spec = "auto") {
   const patterns = (spec === "auto" ? AUTO_TOTALS : spec).map((p) => ({ line: new RegExp(p.line), count: new RegExp(p.count, "g") }));
   const t = { passed: 0, failed: 0, skipped: 0, lines: 0 };
@@ -311,7 +327,7 @@ function testTotals(text, spec = "auto") {
         const word = String(c[2] || "").toLowerCase();
         const kind = KIND[word] ?? word;
         if (kind === "total") total = Number(c[1]);
-        else if (kind in t) t[kind] += Number(c[1]);
+        else if (kind in t) t[kind] += c[1] === "" ? 1 : Number(c[1]); // an empty count group: the line is one test
       }
       if (total !== null) t.passed += Math.max(0, total - t.failed - t.skipped); // "DONE n tests" counts all of them
       break;
@@ -528,6 +544,14 @@ function makeRunner(repo, host, mode, opts) {
         return false;
       }
     }
+    for (const rel of [RUN_REL, SERVICES_REL]) {
+      const text = fileAt(repo, from, rel) ?? (fs.existsSync(path.join(repo, rel)) ? fs.readFileSync(path.join(repo, rel), "utf8") : "");
+      const bad = text.split(/\r?\n/).find((l) => !/^\s*#/.test(l) && UNFILLED_RE.test(l));
+      if (bad) {
+        say(`FAIL: ${rel} still has a value to fill in: ${bad.trim().slice(0, 100)}`);
+        return false;
+      }
+    }
     const expected = expandMode(cfg, mode);
     if (!expected) {
       say(`FAIL: no mode "${mode}" in ${CONFIG_REL} (modes: ${Object.keys(cfg.modes).join(", ")})`);
@@ -680,6 +704,783 @@ function makeRunner(repo, host, mode, opts) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// init: write the per-project files (local-ci.json, ci-run.sh, ci-services.sh) from the project's own CI workflow
+// ---------------------------------------------------------------------------------------------------------------------
+// The workflow is the source of truth, so init translates it instead of guessing: the chosen job's `run:` steps become
+// ci-run.sh steps, its `services:` become ci-services.sh, its setup actions (setup-node, setup-python, ...) or
+// `container:` pick the image, and its env comes along. It does not emulate GitHub Actions (that is what act does,
+// with a runner image of many GB): a `uses:` step other than a known setup action is skipped and named in the report.
+// A project with no workflow is set up from its stack (lockfiles, package.json scripts, pyproject, go.mod, ...). What
+// init cannot know (a secret's dev-only value, an expression with no local meaning) is left as a <placeholder>, which
+// the runner and the orchestrator's lint refuse until someone fills it. Nothing is overwritten without --force.
+
+// A small YAML reader: block mappings and sequences, plain and quoted scalars, block scalars (| and >), flow
+// collections, comments. Enough for CI workflows; anchors and tags are not supported (their text is kept as is).
+function parseYaml(text) {
+  const raw = String(text).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+  const lines = raw.map((t) => ({ indent: t.match(/^ */)[0].length, text: t }));
+  let i = 0;
+  const strip = (s) => {
+    let q = null;
+    for (let k = 0; k < s.length; k++) {
+      const ch = s[k];
+      if (q) {
+        if (q === '"' && ch === "\\") k++;
+        else if (ch === q) {
+          if (q === "'" && s[k + 1] === "'") k++;
+          else q = null;
+        }
+      } else if ((ch === '"' || ch === "'") && (k === 0 || /[\s[{,:]/.test(s[k - 1]))) q = ch;
+      else if (ch === "#" && (k === 0 || /\s/.test(s[k - 1]))) return s.slice(0, k).trimEnd();
+    }
+    return s.trimEnd();
+  };
+  const content = (l) => strip(l.text).trim();
+  const skip = () => {
+    while (i < lines.length && (!content(lines[i]) || /^(---|\.\.\.)$/.test(content(lines[i])))) i++;
+  };
+  const KEY = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s"'#[\]{},][^#]*?|[^\s"'#[\]{},])\s*:(?:\s+(.*)|$)/;
+  function scalar(s) {
+    s = s.trim();
+    if (s.startsWith('"')) {
+      try {
+        return JSON.parse(s.replace(/\\'/g, "'").replace(/\t/g, "\\t"));
+      } catch {
+        return s.slice(1, -1);
+      }
+    }
+    if (s.startsWith("'")) return s.slice(1, -1).replace(/''/g, "'");
+    if (s.startsWith("[") || s.startsWith("{")) return flow(s);
+    if (s === "~" || s === "null") return null;
+    return s;
+  }
+  function flow(s) {
+    let p = 0;
+    const ws = () => {
+      while (p < s.length && /\s/.test(s[p])) p++;
+    };
+    const item = () => {
+      ws();
+      if (s[p] === "[") {
+        p++;
+        const out = [];
+        for (ws(); s[p] !== "]" && p < s.length; ws()) {
+          out.push(item());
+          ws();
+          if (s[p] === ",") p++;
+        }
+        p++;
+        return out;
+      }
+      if (s[p] === "{") {
+        p++;
+        const out = {};
+        for (ws(); s[p] !== "}" && p < s.length; ws()) {
+          const k = atom(true);
+          ws();
+          let v = null;
+          if (s[p] === ":") {
+            p++;
+            v = item();
+          }
+          out[k] = v;
+          ws();
+          if (s[p] === ",") p++;
+        }
+        p++;
+        return out;
+      }
+      return atom(false);
+    };
+    const atom = (isKey) => {
+      ws();
+      const start = p;
+      if (s[p] === '"' || s[p] === "'") {
+        const q = s[p++];
+        while (p < s.length && s[p] !== q) p += s[p] === "\\" && q === '"' ? 2 : 1;
+        p++;
+        return scalar(s.slice(start, p));
+      }
+      while (p < s.length && !(isKey ? /[,:}\]]/ : /[,}\]]/).test(s[p])) p++;
+      return scalar(s.slice(start, p));
+    };
+    return item();
+  }
+  function block(header, ind) {
+    const keep = header.includes("+");
+    const chompAll = header.includes("-");
+    const body = [];
+    let bi = null;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (l.text.trim() && l.indent <= ind) break;
+      if (l.text.trim() && bi === null) bi = l.indent;
+      body.push(l.text);
+      i++;
+    }
+    let out = body.map((t) => t.slice(bi ?? 0));
+    while (!keep && out.length && !out[out.length - 1].trim()) out.pop();
+    let s;
+    if (header.startsWith(">")) s = out.reduce((acc, l, k) => (k === 0 ? l : acc + (l === "" ? "\n" : acc.endsWith("\n") ? l : " " + l)), "");
+    else s = out.join("\n");
+    return chompAll ? s : s + "\n";
+  }
+  function value(rest, ind) {
+    if (/^[|>][-+0-9]*$/.test(rest)) return block(rest, ind);
+    if ((rest.startsWith("[") || rest.startsWith("{")) && !balanced(rest)) {
+      while (i < lines.length && !balanced(rest)) rest += " " + content(lines[i++]);
+      return scalar(rest);
+    }
+    if (!/^["'[{]/.test(rest)) {
+      // A plain scalar can continue on more-indented lines.
+      for (skip(); i < lines.length && lines[i].indent > ind && !KEY.test(content(lines[i])) && !content(lines[i]).startsWith("- "); skip()) rest += " " + content(lines[i++]);
+    }
+    return scalar(rest);
+  }
+  const balanced = (s) => {
+    let d = 0;
+    for (const ch of s.replace(/"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'/g, "")) d += ch === "[" || ch === "{" ? 1 : ch === "]" || ch === "}" ? -1 : 0;
+    return d <= 0;
+  };
+  function node(minIndent) {
+    skip();
+    if (i >= lines.length || lines[i].indent < minIndent) return null;
+    const c = content(lines[i]);
+    if (c === "-" || c.startsWith("- ")) return seq(lines[i].indent);
+    if (KEY.test(c)) return map(lines[i].indent);
+    const ind = lines[i].indent;
+    i++;
+    return value(c, ind - 1);
+  }
+  function seq(ind) {
+    const out = [];
+    for (skip(); i < lines.length && lines[i].indent === ind; skip()) {
+      const c = content(lines[i]);
+      if (!(c === "-" || c.startsWith("- "))) break;
+      const rest = c.slice(1).trimStart();
+      if (!rest) {
+        i++;
+        out.push(node(ind + 1));
+        continue;
+      }
+      const col = ind + (c.length - rest.length);
+      if (KEY.test(rest) && !/^["'[{]/.test(rest.replace(/^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*:.*/, "x"))) {
+        lines[i] = { indent: col, text: " ".repeat(col) + rest };
+        out.push(map(col));
+      } else if (rest === "-" || rest.startsWith("- ")) {
+        lines[i] = { indent: col, text: " ".repeat(col) + rest };
+        out.push(seq(col));
+      } else {
+        i++;
+        out.push(value(rest, ind));
+      }
+    }
+    return out;
+  }
+  function map(ind) {
+    const out = {};
+    for (skip(); i < lines.length && lines[i].indent === ind; skip()) {
+      const c = content(lines[i]);
+      const m = c.match(KEY);
+      if (!m || c.startsWith("- ")) break;
+      const key = String(scalar(m[1]));
+      const rest = (m[2] || "").trim();
+      i++;
+      if (rest) out[key] = value(rest, ind);
+      else {
+        skip();
+        const next = i < lines.length ? lines[i] : null;
+        if (next && next.indent > ind) out[key] = node(ind + 1);
+        else if (next && next.indent === ind && /^- |^-$/.test(content(next))) out[key] = seq(ind);
+        else out[key] = null;
+      }
+    }
+    return out;
+  }
+  const doc = node(0);
+  return doc;
+}
+
+// Docker images for the languages the usual setup actions install. A version the workflow leaves open ("20.x", "lts/*",
+// "stable") becomes the image's matching tag.
+const SETUP_IMAGES = {
+  node: { action: /^actions\/setup-node@/, input: "node-version", file: "node-version-file", image: (v) => `node:${v || "22"}-bookworm`, cache: { npm_config_cache: "/src/.lci-cache/npm" }, keep: ["node_modules"] },
+  python: { action: /^actions\/setup-python@/, input: "python-version", file: "python-version-file", image: (v) => `python:${v || "3.12"}-bookworm`, cache: { PIP_CACHE_DIR: "/src/.lci-cache/pip", UV_CACHE_DIR: "/src/.lci-cache/uv", POETRY_VIRTUALENVS_IN_PROJECT: "true" }, keep: [".venv"] },
+  go: { action: /^actions\/setup-go@/, input: "go-version", file: "go-version-file", image: (v) => (v ? `golang:${v}-bookworm` : "golang:bookworm"), cache: { GOMODCACHE: "/src/.lci-cache/go/mod", GOCACHE: "/src/.lci-cache/go/build" }, keep: [] },
+  java: { action: /^actions\/setup-java@/, input: "java-version", file: "java-version-file", image: (v) => `eclipse-temurin:${v || "21"}-jdk`, cache: { MAVEN_OPTS: "-Dmaven.repo.local=/src/.lci-cache/m2", GRADLE_USER_HOME: "/src/.lci-cache/gradle" }, keep: [] },
+  ruby: { action: /^ruby\/setup-ruby@/, input: "ruby-version", file: null, image: (v) => `ruby:${v || "3.3"}-bookworm`, cache: { BUNDLE_PATH: "/src/.lci-cache/bundle" }, keep: [] },
+  php: { action: /^shivammathur\/setup-php@/, input: "php-version", file: null, image: (v) => `php:${v || "8.3"}-cli`, cache: { COMPOSER_CACHE_DIR: "/src/.lci-cache/composer" }, keep: ["vendor"] },
+  rust: { action: /^(dtolnay\/rust-toolchain|actions-rs\/toolchain)@/, input: "toolchain", file: null, image: (v) => `rust:${/^\d/.test(v || "") ? v + "-" : ""}bookworm`, cache: { CARGO_HOME: "/src/.lci-cache/cargo" }, keep: ["target"] },
+  bun: { action: /^oven-sh\/setup-bun@/, input: "bun-version", file: null, image: (v) => `oven/bun:${/^\d/.test(v || "") ? v : "1"}`, cache: { BUN_INSTALL_CACHE_DIR: "/src/.lci-cache/bun" }, keep: ["node_modules"] },
+};
+// The language of a container image, for its package caches.
+const IMAGE_LANGS = [[/(^|\/)node:/, "node"], [/(^|\/)python:/, "python"], [/(^|\/)golang:/, "go"], [/(^|\/)ruby:/, "ruby"], [/(^|\/)php:/, "php"], [/(^|\/)rust:/, "rust"], [/temurin|openjdk|maven|gradle/, "java"], [/oven\/bun/, "bun"]];
+// The `uses:` steps a local run does without, and why.
+const SKIP_REASONS = [
+  [/^actions\/checkout@/, "the runner puts the tested commit in /src"],
+  [/^actions\/cache@|\/cache@/, "keepDirs and .lci-cache keep dependencies between runs"],
+  [/^actions\/(upload|download)-artifact@/, "the logs of every run stay in the results folder"],
+  [/codecov|coveralls|sonar/i, "uploads to a hosted service"],
+  [/deploy|publish|release|login|docker\/(build-push|setup-buildx|metadata)/i, "deploys or publishes: not a check"],
+];
+const DEPLOY_RE = /\b(deploy|publish|docker push|docker login|gh release|npm publish|twine upload|terraform apply|kubectl|helm (?:upgrade|install)|aws |gcloud |az |firebase deploy|vercel|netlify)\b/;
+const INSTALL_RE = /^(?:\s*(?:sudo\s+)?)(npm (?:ci|install|i)\b|pnpm (?:i|install)\b|yarn(?: install)?(?:\s|$)|bun install\b|pip3? install\b|python3? -m pip install\b|poetry install\b|uv (?:sync|pip install)\b|pipenv install\b|go mod (?:download|tidy)\b|composer install\b|bundle install\b|cargo fetch\b)/m;
+const LINT_RE = /\b(lint|eslint|ruff|flake8|pylint|black --check|isort --check|prettier --check|format:check|fmt --check|mypy|pyright|tsc|typecheck|type-check|go vet|golangci-lint|clippy|cargo fmt|rubocop|phpstan|psalm)\b/;
+const TEST_RE = /\b(test|tests|pytest|jest|vitest|mocha|phpunit|rspec|go test|cargo test|tox|nox|bun test|node --test)\b/;
+// Test runners whose summary testTotals("auto") reads.
+const KNOWN_TEST_RUNNER = /\b(pytest|jest|vitest|mocha|go test|gotestsum|cargo test|bun test|node --test)\b/;
+
+const slug = (s, n = 30) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, n).replace(/-+$/, "");
+const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+// A value for `export K=...`: single-quoted, or double-quoted when it refers to another variable (${X}).
+const shValue = (s) => (/\$\{[A-Za-z_]\w*\}/.test(s) ? `"${String(s).replace(/(["\\`])/g, "\\$1")}"` : shq(s));
+const exportLine = (k, v) => `export ${k}=${shValue(v)}`;
+const sha256 = (text) => createHash("sha256").update(String(text).replace(/\r\n/g, "\n")).digest("hex");
+const readRepoFile = (repo, rel) => (fs.existsSync(path.join(repo, rel)) ? fs.readFileSync(path.join(repo, rel), "utf8") : null);
+
+function normaliseVersion(v) {
+  v = String(v ?? "").trim();
+  if (!v || /^(latest|stable|lts\/\*|node|\*)$/i.test(v)) return /^lts/i.test(v) ? "lts" : "";
+  if (/^lts\//i.test(v)) return "lts";
+  const m = v.match(/^v?(\d+(?:\.\d+){0,2})(?:\.x|\.\*)?$/);
+  return m ? m[1] : null; // a range (">=3.10", "^20") is left for a person to choose
+}
+// The version a version file names: .nvmrc / .node-version / .python-version (first line), go.mod (`go 1.22`).
+function versionFromFile(repo, rel) {
+  const t = readRepoFile(repo, rel);
+  if (t === null) return null;
+  if (/go\.mod$/.test(rel)) return (t.match(/^go\s+(\d+\.\d+)/m) || [])[1] || null;
+  if (/package\.json$/.test(rel)) {
+    try {
+      return normaliseVersion((JSON.parse(t).engines || {}).node || "");
+    } catch {
+      return null;
+    }
+  }
+  return normaliseVersion(t.split(/\r?\n/)[0].replace(/^v/, ""));
+}
+
+// Every job in .github/workflows that runs commands, each with a score: the one most like "the checks of a push".
+function workflowJobs(repo) {
+  const dir = path.join(repo, ".github", "workflows");
+  if (!fs.existsSync(dir)) return [];
+  const jobs = [];
+  for (const f of fs.readdirSync(dir).filter((x) => /\.ya?ml$/.test(x)).sort()) {
+    const rel = `.github/workflows/${f}`;
+    const text = fs.readFileSync(path.join(dir, f), "utf8");
+    let wf;
+    try {
+      wf = parseYaml(text);
+    } catch {
+      continue;
+    }
+    if (!wf || typeof wf !== "object" || !wf.jobs || typeof wf.jobs !== "object") continue;
+    const on = wf.on ?? wf.true; // a bare `on:` key reads as "on" here, as the YAML 1.1 boolean in some readers
+    const triggers = typeof on === "string" ? [on] : Array.isArray(on) ? on : Object.keys(on || {});
+    for (const [id, job] of Object.entries(wf.jobs)) {
+      if (!job || !Array.isArray(job.steps) || !job.steps.some((s) => s && s.run)) continue;
+      const runs = job.steps.map((s) => String((s && s.run) || "")).join("\n");
+      const runsOn = JSON.stringify(job["runs-on"] || "");
+      let score = 0;
+      if (triggers.some((t) => /^(push|pull_request)$/.test(t))) score += 2;
+      if (/test|check|ci|lint|build|verify/i.test(id + " " + (job.name || ""))) score += 1;
+      if (TEST_RE.test(runs)) score += 3;
+      if (/windows|macos/i.test(runsOn) && !/ubuntu|linux/i.test(runsOn)) score -= 5;
+      if (DEPLOY_RE.test(runs) || /deploy|release|publish/i.test(id)) score -= 4;
+      jobs.push({ file: rel, text, wf, id, job, score });
+    }
+  }
+  return jobs;
+}
+
+// The stack of a project with no usable workflow: image, install, and the checks its own config names.
+function detectStack(repo) {
+  const has = (f) => fs.existsSync(path.join(repo, f));
+  const notes = [];
+  if (has("package.json")) {
+    let pkg = {};
+    try {
+      pkg = JSON.parse(readRepoFile(repo, "package.json"));
+    } catch {
+      notes.push("package.json is not valid JSON");
+    }
+    const scripts = pkg.scripts || {};
+    const pm = has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lock") || has("bun.lockb") ? "bun" : "npm";
+    const lock = { pnpm: "pnpm-lock.yaml", yarn: "yarn.lock", bun: "bun.lock", npm: has("package-lock.json") ? "package-lock.json" : null }[pm];
+    const install = { pnpm: "corepack enable && pnpm install --frozen-lockfile", yarn: "corepack enable && yarn install --frozen-lockfile", bun: "bun install --frozen-lockfile", npm: lock ? "npm ci" : "npm install" }[pm];
+    const run = (s) => (pm === "npm" ? (s === "test" ? "npm test" : `npm run ${s}`) : `${pm} run ${s}`);
+    const steps = [{ name: "install", body: install, kind: "install" }];
+    const pick = (...names) => names.find((n) => scripts[n]);
+    const lint = pick("lint");
+    const types = pick("typecheck", "type-check", "check-types", "tsc");
+    const unit = pick("test:unit", "test");
+    const build = pick("build");
+    if (lint) steps.push({ name: "lint", body: run(lint), kind: "lint" });
+    if (types) steps.push({ name: "typecheck", body: run(types), kind: "lint" });
+    if (unit) steps.push({ name: "unit", body: run(unit), kind: "test", known: KNOWN_TEST_RUNNER.test(scripts[unit]) || pm === "bun" });
+    if (build) steps.push({ name: "build", body: run(build), kind: "build" });
+    const lang = pm === "bun" ? "bun" : "node";
+    const v = lang === "node" ? versionFromFile(repo, ".nvmrc") ?? versionFromFile(repo, ".node-version") ?? versionFromFile(repo, "package.json") : null;
+    return { lang, what: `${pm === "bun" ? "Bun" : "Node"} (${lock || "package.json"}, ${pm})`, version: v || "", steps, notes };
+  }
+  if (has("pyproject.toml") || has("requirements.txt") || has("setup.py")) {
+    const py = readRepoFile(repo, "pyproject.toml") || "";
+    const uv = has("uv.lock");
+    const poetry = has("poetry.lock") || /\[tool\.poetry\]/.test(py);
+    const pre = uv ? "uv run " : poetry ? "poetry run " : "";
+    const install = uv
+      ? "pip install uv && uv sync --frozen"
+      : poetry
+        ? "pip install poetry && poetry install --no-interaction"
+        : has("requirements.txt")
+          ? ["pip install -r requirements.txt", ...["requirements-dev.txt", "requirements-test.txt", "dev-requirements.txt"].filter(has).map((f) => `pip install -r ${f}`)].join("\n")
+          : 'pip install -e ".[dev]" || pip install -e ".[test]" || pip install -e .';
+    const steps = [{ name: "install", body: install, kind: "install" }];
+    if (/\[tool\.ruff/.test(py) || has("ruff.toml") || has(".ruff.toml")) steps.push({ name: "lint", body: `${pre}ruff check .`, kind: "lint" });
+    if (/\[tool\.mypy/.test(py) || has("mypy.ini")) steps.push({ name: "typecheck", body: `${pre}mypy .`, kind: "lint" });
+    steps.push({ name: "unit", body: `${pre}pytest -q`, kind: "test", known: true });
+    if (!/pytest/.test(py + (readRepoFile(repo, "requirements-dev.txt") || "") + (readRepoFile(repo, "requirements.txt") || ""))) notes.push("pytest is not named in the project's dependencies: check that the unit step's test command is right");
+    const v = versionFromFile(repo, ".python-version") ?? (readRepoFile(repo, "runtime.txt") || "").replace(/^python-/, "").trim().split(".").slice(0, 2).join(".");
+    return { lang: "python", what: `Python (${uv ? "uv.lock" : poetry ? "poetry" : has("requirements.txt") ? "requirements.txt" : "pyproject.toml"})`, version: v || "", steps, notes };
+  }
+  if (has("go.mod")) {
+    return {
+      lang: "go",
+      what: "Go (go.mod)",
+      version: versionFromFile(repo, "go.mod") || "",
+      steps: [
+        { name: "install", body: "go mod download", kind: "install" },
+        { name: "vet", body: "go vet ./...", kind: "lint" },
+        { name: "unit", body: "go test -v ./...", kind: "test", known: true },
+      ],
+      notes,
+    };
+  }
+  if (has("Cargo.toml")) {
+    return { lang: "rust", what: "Rust (Cargo.toml)", version: "", steps: [{ name: "install", body: "cargo fetch", kind: "install" }, { name: "unit", body: "cargo test", kind: "test", known: true }], notes };
+  }
+  if (has("composer.json")) {
+    notes.push("the php image has no Composer: the install step installs it");
+    return {
+      lang: "php",
+      what: "PHP (composer.json)",
+      version: "",
+      steps: [
+        { name: "install", body: "apt-get update -qq && apt-get install -y -qq git unzip >/dev/null\ncurl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer\ncomposer install --no-interaction --no-progress", kind: "install" },
+        { name: "unit", body: "vendor/bin/phpunit", kind: "test", known: false },
+      ],
+      notes,
+    };
+  }
+  return null;
+}
+
+// Turns `${{ ... }}` into what a local run can use: a matrix value, a shell variable for env/secrets/vars (each
+// secret or var gets a dev-only placeholder export), or a placeholder for anything with no local meaning.
+function expressionSubst(ctx) {
+  return (text) =>
+    String(text ?? "").replace(/\$\{\{\s*(.*?)\s*\}\}/g, (all, expr) => {
+      let m;
+      if ((m = expr.match(/^matrix\.([\w-]+)$/))) {
+        if (m[1] in ctx.matrix) return String(ctx.matrix[m[1]]);
+        ctx.unknown.add(all);
+        return `<${expr}: no value>`;
+      }
+      if ((m = expr.match(/^env\.(\w+)$/))) return `\${${m[1]}}`;
+      if ((m = expr.match(/^(secrets|vars)\.(\w+)$/))) {
+        (m[1] === "secrets" ? ctx.secrets : ctx.vars).add(m[2]);
+        return `\${${m[2]}}`;
+      }
+      if (expr === "github.workspace") return "/src";
+      if (expr === "runner.temp") return "/tmp";
+      if (expr === "runner.os") return "Linux";
+      if (expr === "github.event_name") return "push";
+      ctx.unknown.add(all);
+      return `<${expr.replace(/[<>]/g, "")}: no local value>`;
+    });
+}
+
+// The plan for the files: from the chosen workflow job, or from the stack.
+function planFromJob(repo, chosen) {
+  const { job } = chosen;
+  const notes = [];
+  const skipped = [];
+  const matrixAll = (job.strategy && job.strategy.matrix) || {};
+  const matrix = {};
+  const matrixNote = [];
+  for (const [k, v] of Object.entries(matrixAll)) {
+    if (k === "include" || k === "exclude") continue;
+    if (Array.isArray(v) && v.length) {
+      matrix[k] = v[0] && typeof v[0] === "object" ? JSON.stringify(v[0]) : v[0];
+      if (v.length > 1) matrixNote.push(`${k}: ${matrix[k]} (first of ${v.join(", ")})`);
+      else matrixNote.push(`${k}: ${matrix[k]}`);
+    }
+  }
+  if (Array.isArray(matrixAll.include)) for (const inc of matrixAll.include) if (inc && typeof inc === "object") for (const [k, v] of Object.entries(inc)) if (!(k in matrix)) matrix[k] = v;
+  if (matrixNote.some((n) => n.includes("first of"))) notes.push(`the hosted CI runs every matrix combination; local CI runs one (${matrixNote.join("; ")}). Change the values in ci-run.sh to test another`);
+  const ctx = { matrix, secrets: new Set(), vars: new Set(), unknown: new Set() };
+  const sub = expressionSubst(ctx);
+
+  let image = null;
+  let imageFrom = null;
+  let lang = null;
+  const extraLangs = [];
+  if (job.container) {
+    image = sub(typeof job.container === "string" ? job.container : job.container.image);
+    imageFrom = "the job's container";
+    lang = (IMAGE_LANGS.find(([re]) => re.test(image)) || [])[1] || null;
+  }
+  const subAll = (o) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, sub(v)]));
+  const env = subAll({ ...(chosen.wf.env || {}), ...((job.container && job.container.env) || {}), ...(job.env || {}) });
+  const steps = [];
+  const setupCmds = [];
+  const used = new Set();
+  const uniq = (n) => {
+    let name = n || "step";
+    for (let k = 2; used.has(name); k++) name = `${n}-${k}`;
+    used.add(name);
+    return name;
+  };
+  const defaultsDir = (job.defaults && job.defaults.run && job.defaults.run["working-directory"]) || (chosen.wf.defaults && chosen.wf.defaults.run && chosen.wf.defaults.run["working-directory"]) || ".";
+  const defaultShell = (job.defaults && job.defaults.run && job.defaults.run.shell) || (chosen.wf.defaults && chosen.wf.defaults.run && chosen.wf.defaults.run.shell) || null;
+  for (const [n, s] of job.steps.entries()) {
+    if (!s || typeof s !== "object") continue;
+    const label = s.name || s.uses || String(s.run || "").split("\n")[0];
+    if (s.uses) {
+      const uses = String(s.uses);
+      const w = s.with || {};
+      const setup = Object.entries(SETUP_IMAGES).find(([, d]) => d.action.test(uses));
+      if (setup) {
+        const [l, d] = setup;
+        let v = w[d.input] !== undefined ? normaliseVersion(sub(w[d.input])) : d.file && w[d.file] ? versionFromFile(repo, sub(w[d.file])) : "";
+        if (v === null) {
+          notes.push(`${uses} asks for ${d.input} "${sub(w[d.input] ?? w[d.file])}", which is not one version: pick the image tag in local-ci.json`);
+          v = "<version>";
+        }
+        if (!image) {
+          image = d.image(v);
+          imageFrom = `${uses.split("@")[0]}${v ? ` ${d.input} ${v}` : ""}`;
+          lang = l;
+        } else if (l !== lang) extraLangs.push({ lang: l, version: v, uses });
+        continue;
+      }
+      if (/^pnpm\/action-setup@/.test(uses)) {
+        setupCmds.push(`npm install -g pnpm${w.version ? "@" + sub(w.version) : ""}`);
+        continue;
+      }
+      const why = SKIP_REASONS.find(([re]) => re.test(uses));
+      skipped.push(`${uses.split("@")[0]}${why ? ` (${why[1]})` : " (an action: redo what it does in ci-run.sh if the checks need it)"}`);
+      continue;
+    }
+    if (!s.run) continue;
+    let body = sub(s.run).replace(/\n+$/, "");
+    if (DEPLOY_RE.test(body) || /deploy|publish|release/i.test(s.name || "")) {
+      skipped.push(`"${label}" (deploys or publishes: not a check)`);
+      continue;
+    }
+    if (s.if) notes.push(`"${label}" has a condition (if: ${s.if}); local CI runs it always`);
+    if (/\$GITHUB_ENV|\$\{GITHUB_ENV\}|\$GITHUB_PATH/.test(body)) notes.push(`"${label}" writes $GITHUB_ENV or $GITHUB_PATH, which only the hosted runner carries to later steps: export what it sets in ci-run.sh instead`);
+    const shell = s.shell || defaultShell || "";
+    if (shell && !/^(bash|sh)\b/.test(shell)) {
+      if (/^python/.test(shell)) body = `python - <<'LOCAL_CI_PY'\n${body}\nLOCAL_CI_PY`;
+      else body = `<this step runs in ${shell}: rewrite it for bash>\n${body.split("\n").map((l) => "# " + l).join("\n")}`;
+    }
+    const kind = INSTALL_RE.test(body) ? "install" : TEST_RE.test(body) && !LINT_RE.test(body.replace(TEST_RE, "")) ? "test" : LINT_RE.test(body) ? "lint" : /\bbuild\b/.test(body) ? "build" : "other";
+    let known = kind === "test" && KNOWN_TEST_RUNNER.test(body);
+    if (kind === "test" && !known && /\b(npm|pnpm|yarn|bun) (run )?test\b/.test(body)) {
+      const pkg = readRepoFile(repo, path.posix.join(s["working-directory"] || defaultsDir, "package.json"));
+      try {
+        known = KNOWN_TEST_RUNNER.test(String(JSON.parse(pkg).scripts.test || "")) || /\bbun test\b/.test(body);
+      } catch {}
+    }
+    const name = uniq(slug(s.name) || (kind === "install" ? "install" : slug(body.split("\n")[0], 20)) || `step-${n + 1}`);
+    // `go test` prints no totals unless verbose; -v lists each test, which testTotals counts.
+    if (/\bgo test\b/.test(body) && !/\bgo test\b[^\n]*\s-(v|json)\b/.test(body)) {
+      body = body.replace(/\bgo test\b/g, "go test -v");
+      notes.push(`"${label}": go test runs with -v here, so the log lists each test and the totals can be counted`);
+    }
+    steps.push({ name, body, kind, known, dir: sub(s["working-directory"] || defaultsDir), env: subAll(s.env), pipefail: /^bash\b/.test(shell), label });
+  }
+  if (setupCmds.length) steps.unshift({ name: uniq("setup"), body: setupCmds.join("\n"), kind: "install", dir: ".", env: {} });
+  for (const x of extraLangs) {
+    notes.push(`the job also sets up ${x.lang} ${x.version} (${x.uses.split("@")[0]}), which the ${lang} image does not have: install it in the setup step or choose an image that has both`);
+    steps.unshift({ name: uniq(`setup-${x.lang}`), body: `<install ${x.lang} ${x.version || ""} in this image, or choose an image that has both>`, kind: "install", dir: ".", env: {} });
+  }
+  let stack = null;
+  if (!image) {
+    stack = detectStack(repo);
+    if (stack) {
+      image = SETUP_IMAGES[stack.lang].image(stack.version);
+      imageFrom = `the project's stack, ${stack.what} (the job runs on the hosted runner's own tools)`;
+      lang = stack.lang;
+    } else {
+      image = "<the image the CI job runs in, with bash, find and tar>";
+      imageFrom = "nothing: the job sets up no language and runs on the hosted runner's tools";
+    }
+  }
+
+  // services: in the hosted CI a job on the runner reaches each service on localhost:<host port>; a job in a container
+  // reaches it by its name. Here every service is published on the services container, which the steps share as
+  // localhost, so service names in the env are rewritten to localhost.
+  const services = [];
+  for (const [sname, svc] of Object.entries(job.services || {})) {
+    if (!svc) continue;
+    const s = typeof svc === "string" ? { image: svc } : svc;
+    if (s.credentials) notes.push(`service ${sname} pulls with credentials: log the inner Docker in (ci-services.sh) or use a public image`);
+    const ports = (s.ports || []).map((p) => {
+      const t = sub(p);
+      return t.includes(":") ? t : `${t}:${t}`;
+    });
+    services.push({ name: slug(sname, 40) || "service", image: sub(s.image), ports: job.container ? ports.map((p) => p.split(":").pop()).map((p) => `${p}:${p}`) : ports, env: subAll(s.env), options: sub(s.options || "") });
+  }
+  if (services.length && job.container) {
+    const names = services.map((s) => s.name);
+    const re = new RegExp(`(^|[@/])(${names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?=[:/]|$)`, "g");
+    for (const k of Object.keys(env)) env[k] = String(env[k]).replace(re, "$1localhost");
+    for (const st of steps) for (const k of Object.keys(st.env)) st.env[k] = String(st.env[k]).replace(re, "$1localhost");
+    notes.push(`the job runs in a container and reaches services by name (${names.join(", ")}); here they are on localhost, and the env was changed to match`);
+  }
+  if (ctx.unknown.size) notes.push(`expressions with no local value were left as placeholders: ${[...ctx.unknown].join(", ")}`);
+  return { from: `${chosen.file}, job "${chosen.id}"`, source: { workflow: chosen.file, job: chosen.id, sha256: sha256(chosen.text) }, image, imageFrom, lang, env, steps, services, secrets: ctx.secrets, vars: ctx.vars, notes, skipped, matrix, sub };
+}
+
+function planFromStack(repo, stack) {
+  return {
+    from: `the project's stack: ${stack.what} (no workflow job runs commands)`,
+    source: null,
+    image: SETUP_IMAGES[stack.lang].image(stack.version),
+    imageFrom: stack.what + (stack.version ? `, version ${stack.version}` : ", the image's default version"),
+    lang: stack.lang,
+    env: {},
+    steps: stack.steps.map((s) => ({ dir: ".", env: {}, known: false, ...s })),
+    services: [],
+    secrets: new Set(),
+    vars: new Set(),
+    notes: [...stack.notes, "there is no CI workflow to mirror: these are the project's usual checks. When a workflow is added, run init --force again"],
+    skipped: [],
+    sub: (t) => String(t ?? ""),
+  };
+}
+
+// The image pinned by digest, so a run next month uses the same image as today: pulled once, then its repo digest.
+function pinImage(image, say) {
+  if (!image || PLACEHOLDER_RE.test(image) || /@sha256:/.test(image)) return image;
+  say(`  pulling ${image} to pin it by digest...`);
+  const run = (args, t) => spawnSync(DOCKER[0], [...DOCKER.slice(1), ...args], { encoding: "utf8", timeout: t, windowsHide: true });
+  if (run(["pull", "-q", image], 900000).status !== 0) {
+    say(`  could not pull ${image}: left unpinned (lint warns until it is pinned)`);
+    return image;
+  }
+  const out = (run(["image", "inspect", "--format", "{{index .RepoDigests 0}}", image], 60000).stdout || "").trim();
+  const digest = (out.match(/@(sha256:[0-9a-f]{64})$/) || [])[1];
+  return digest ? `${image}@${digest}` : image;
+}
+
+function renderRunScript(plan, modes) {
+  const L = [];
+  L.push("#!/bin/bash");
+  L.push(`# Generated by \`local-ci.mjs init\` from ${plan.from}. Review it before the first run, then keep it in`);
+  L.push("# step with the source by hand: when the workflow's steps, env or images change, change this file too.");
+  L.push("#");
+  L.push("# Runs inside the steps container with the tested commit in /src. Every step goes through `step <name> <dir> <fn>`:");
+  L.push("# its output goes to /out/<name>.log and one line (name, exit code, seconds) to /out/steps.tsv. Step names must");
+  L.push("# match the modes in local-ci.json; a step a mode lists that never ran is reported as failed.");
+  L.push("set -u");
+  L.push('mode="${1:?usage: ci-run.sh MODE}"');
+  L.push("");
+  L.push("export CI=true DEBIAN_FRONTEND=noninteractive");
+  L.push("# Files the hosted runner provides to steps; here they only stop a step that writes to them from failing.");
+  L.push("export GITHUB_WORKSPACE=/src RUNNER_TEMP=/tmp GITHUB_OUTPUT=/tmp/github-output GITHUB_ENV=/tmp/github-env GITHUB_STEP_SUMMARY=/tmp/github-summary GITHUB_PATH=/tmp/github-path");
+  const cache = SETUP_IMAGES[plan.lang] ? SETUP_IMAGES[plan.lang].cache : {};
+  if (Object.keys(cache).length) {
+    L.push("# Package caches inside /src/.lci-cache, which the source volume keeps between runs (keepDirs).");
+    for (const [k, v] of Object.entries(cache)) L.push(exportLine(k, v));
+  }
+  if (plan.secrets.size || plan.vars.size) {
+    L.push("# The workflow's secrets and variables. This file is committed: put DEV-ONLY values here, never a real secret.");
+    for (const k of plan.secrets) L.push(exportLine(k, `<secret ${k}: a dev-only value, never the real one>`));
+    for (const k of plan.vars) L.push(exportLine(k, `<variable ${k}: its value for a local run>`));
+  }
+  const env = Object.entries(plan.env);
+  if (env.length) {
+    L.push("# The workflow's env.");
+    for (const [k, v] of env) if (String(v) !== `\${${k}}`) L.push(exportLine(k, v)); // K=${{ secrets.K }} is the export above
+  }
+  L.push("");
+  L.push("cd /src || exit 9");
+  L.push("step() { # name, dir, command...");
+  L.push('  local n="$1" d="$2" s=$SECONDS');
+  L.push("  shift 2");
+  L.push('  (cd "$d" && "$@") >"/out/$n.log" 2>&1');
+  L.push("  local rc=$?");
+  L.push(`  printf '%s\\t%s\\t%s\\n' "$n" "$rc" "$((SECONDS - s))" >>/out/steps.tsv`);
+  L.push('  echo "$n exit $rc"');
+  L.push("  return $rc");
+  L.push("}");
+  L.push("# The steps of each mode (the same lists as local-ci.json).");
+  L.push('case "$mode" in');
+  for (const [m, list] of Object.entries(modes)) L.push(`  ${m}) steps=" ${list.filter((s) => s !== "services").join(" ")} " ;;`);
+  L.push('  *) echo "unknown mode $mode"; exit 2 ;;');
+  L.push("esac");
+  L.push('want() { case "$steps" in *" $1 "*) return 0 ;; esac; return 1; }');
+  L.push("");
+  L.push("# Each step's commands, exactly as the workflow runs them (bash -e: the first failing command fails the step).");
+  for (const s of plan.steps) {
+    L.push(`s_${s.name.replace(/[^A-Za-z0-9_]/g, "_")}() {`);
+    L.push(s.pipefail ? "set -eo pipefail" : "set -e");
+    for (const [k, v] of Object.entries(s.env || {})) L.push(exportLine(k, plan.sub(v)));
+    L.push(s.body);
+    L.push("}");
+  }
+  L.push("");
+  let firstInstall = true;
+  for (const s of plan.steps) {
+    const call = `step ${s.name} ${shq(s.dir || ".")} s_${s.name.replace(/[^A-Za-z0-9_]/g, "_")}`;
+    // Nothing else can run without the dependencies: the steps that never ran are reported as failed.
+    if (s.kind === "install" && firstInstall) L.push(`want ${s.name} && { ${call} || exit 1; }`);
+    else L.push(`want ${s.name} && ${call}`);
+    if (s.kind === "install") firstInstall = false;
+  }
+  return L.join("\n") + "\n";
+}
+
+function renderServicesScript(plan) {
+  const L = [];
+  L.push("#!/bin/sh");
+  L.push(`# Generated by \`local-ci.mjs init\` from ${plan.from}: the job's services. Runs inside the Docker-in-Docker`);
+  L.push("# container (servicesImage). Each service publishes its ports on this container, which the steps container shares");
+  L.push("# as localhost. Exit non-zero if anything is missing; the runner reports the services step as failed.");
+  L.push("set -u");
+  L.push("");
+  L.push("n=0");
+  L.push("until docker info >/dev/null 2>&1; do");
+  L.push("  n=$((n + 1))");
+  L.push('  [ "$n" -ge 120 ] && { echo "the inner Docker did not start"; exit 1; }');
+  L.push("  sleep 1");
+  L.push("done");
+  L.push("");
+  L.push("healthy() { # container: wait for its health check");
+  L.push("  i=0");
+  L.push('  while [ "$i" -lt 180 ]; do');
+  L.push(`    [ "$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null)" = healthy ] && return 0`);
+  L.push("    i=$((i + 1))");
+  L.push("    sleep 1");
+  L.push("  done");
+  L.push('  echo "$1 did not become healthy"');
+  L.push("  return 1");
+  L.push("}");
+  L.push("");
+  const checked = [];
+  for (const s of plan.services) {
+    const parts = ["docker run -d", `--name ${s.name}`, ...s.ports.map((p) => `-p ${p}`), ...Object.entries(s.env).map(([k, v]) => `-e ${k}=${shValue(plan.sub(v))}`)];
+    if (s.options) parts.push(s.options.replace(/\s+/g, " ").trim());
+    parts.push(s.image);
+    L.push(parts.join(" \\\n  ") + " || exit 1");
+    if (/--health-cmd/.test(s.options)) checked.push(s.name);
+  }
+  if (checked.length) L.push(`for c in ${checked.join(" ")}; do healthy "$c" || exit 1; done`);
+  const unchecked = plan.services.filter((s) => !checked.includes(s.name)).map((s) => s.name);
+  if (unchecked.length) L.push(`# ${unchecked.join(", ")}: no health check in the workflow; the steps may start before ${unchecked.length > 1 ? "they are" : "it is"} ready.`);
+  L.push("docker ps --format '{{.Names}} {{.Status}}'");
+  return L.join("\n") + "\n";
+}
+
+function cmdInit(a, repo) {
+  const say = (l) => console.log(l);
+  const dir = path.join(repo, ".agent-team", "local-ci");
+  const targets = ["local-ci.json", "ci-run.sh", "ci-services.sh"].filter((f) => fs.existsSync(path.join(dir, f)));
+  if (targets.length && !a.force && !a.dryRun) {
+    console.error(`local CI init: ${targets.map((f) => ".agent-team/local-ci/" + f).join(", ")} already there. Nothing was changed; use --force to write over ${targets.length > 1 ? "them" : "it"} (your edits are lost).`);
+    return 1;
+  }
+  const jobs = workflowJobs(repo);
+  let chosen = null;
+  if (a.job) {
+    const [f, j] = a.job.includes(":") ? a.job.split(":") : [null, a.job];
+    chosen = jobs.find((x) => x.id === j && (!f || x.file.endsWith(f)));
+    if (!chosen) {
+      console.error(`local CI init: no job "${a.job}" that runs commands (jobs: ${jobs.map((x) => `${x.file.split("/").pop()}:${x.id}`).join(", ") || "none"})`);
+      return 1;
+    }
+  } else chosen = [...jobs].sort((x, y) => y.score - x.score)[0] || null;
+  let plan;
+  if (chosen) plan = planFromJob(repo, chosen);
+  else {
+    const stack = detectStack(repo);
+    if (!stack) {
+      console.error("local CI init: no workflow job that runs commands and no stack it knows (package.json, pyproject.toml, requirements.txt, go.mod, Cargo.toml, composer.json). Copy the templates from the scaffold's assets/local-ci/ and fill them by hand.");
+      return 1;
+    }
+    plan = planFromStack(repo, stack);
+  }
+  if (!plan.steps.length) {
+    console.error(`local CI init: ${plan.from} has no step to run locally.`);
+    return 1;
+  }
+
+  const lint = plan.steps.filter((s) => s.kind === "install" || s.kind === "lint").map((s) => s.name);
+  const all = plan.steps.map((s) => s.name);
+  const modes = { ci: [...(plan.services.length ? ["services"] : []), ...all] };
+  if (plan.steps.some((s) => s.kind === "lint") && lint.length < all.length) modes.quick = lint;
+  const testSteps = plan.steps.filter((s) => s.kind === "test" && s.known).map((s) => s.name);
+  const unknownTests = plan.steps.filter((s) => s.kind === "test" && !s.known).map((s) => s.name);
+  if (unknownTests.length) plan.notes.push(`${unknownTests.join(", ")} look${unknownTests.length > 1 ? "" : "s"} like tests, but the runner's summary is not one testTotals reads: add ${unknownTests.length > 1 ? "them" : "it"} to testSteps with a testTotals pattern, so a run that found no tests cannot pass`);
+
+  const name = slug(path.basename(repo), 41).replace(/^[^a-z0-9]+/, "") || "project";
+  const pin = !a.noPin && !a.dryRun && spawnSync(DOCKER[0], [...DOCKER.slice(1), "info"], { stdio: "ignore", timeout: 30000, windowsHide: true }).status === 0;
+  if (!pin && !a.noPin && !a.dryRun) plan.notes.push("Docker is not reachable, so the images are not pinned by digest: run init --force again once it is, or pin them by hand");
+  let image = plan.image;
+  let servicesImage = plan.services.length ? "docker:dind" : null;
+  if (pin) {
+    image = pinImage(image, say);
+    if (servicesImage) servicesImage = pinImage(servicesImage, say);
+    for (const s of plan.services) s.image = pinImage(s.image, say);
+  }
+  const keep = [...new Set([...(SETUP_IMAGES[plan.lang] ? SETUP_IMAGES[plan.lang].keep : []), ".lci-cache"])];
+  const cfg = {
+    _comment: `Generated by \`local-ci.mjs init\` from ${plan.from}. local-ci.mjs reads this file; ci-run.sh holds the steps${servicesImage ? " and ci-services.sh the services" : ""}. Keep them in step with the source: when it changes, change these too (lint says when the workflow file changed since). A commit is tested with the copies of these files IN THAT COMMIT.`,
+    name,
+    image,
+    ...(servicesImage ? { servicesImage } : {}),
+    modes,
+    defaultMode: "ci",
+    testSteps,
+    testTotals: "auto",
+    keepDirs: keep,
+    minFreeGb: 10,
+    timeLimitMinutes: 230,
+    schedule: { time: "01:00", mode: "ci" },
+    ...(plan.source ? { source: plan.source } : {}),
+  };
+  const files = { "local-ci.json": JSON.stringify(cfg, null, 2) + "\n", "ci-run.sh": renderRunScript(plan, modes) };
+  if (plan.services.length) files["ci-services.sh"] = renderServicesScript(plan);
+
+  const placeholders = Object.entries(files).flatMap(([f, t]) => t.split("\n").filter((l) => !/^\s*#/.test(l) && PLACEHOLDER_RE.test(l) && !l.includes('"_comment"')).map((l) => `${f}: ${l.trim().slice(0, 100)}`));
+  say(`local CI init: from ${plan.from}`);
+  if (chosen && jobs.length > 1) say(`  other jobs   ${jobs.filter((x) => x !== chosen).map((x) => `${x.file.split("/").pop()}:${x.id}`).join(", ")} (choose one with --job)`);
+  say(`  image        ${image}  (from ${plan.imageFrom})`);
+  say(`  steps        ${all.join(", ")}${testSteps.length ? `  (test totals checked: ${testSteps.join(", ")})` : ""}`);
+  say(`  modes        ${Object.entries(modes).map(([m, l]) => `${m} = ${l.join(" ")}`).join("; ")}`);
+  if (plan.services.length) say(`  services     ${plan.services.map((s) => `${s.name} (${s.image.split("@")[0]})`).join(", ")}`);
+  if (plan.skipped.length) say(`  skipped      ${plan.skipped.join("; ")}`);
+  for (const n of plan.notes) say(`  note         ${n}`);
+  if (placeholders.length) {
+    say(`  to fill      ${placeholders.length} placeholder(s); lint reports each one, and the runner refuses to start while a value is still a placeholder:`);
+    for (const p of placeholders) say(`                 ${p}`);
+  }
+  if (a.dryRun) {
+    for (const [f, t] of Object.entries(files)) say(`\n----- .agent-team/local-ci/${f}\n${t}`);
+    say("(dry run: nothing written)");
+    return 0;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [f, t] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), t);
+  say(`wrote ${Object.keys(files).map((f) => ".agent-team/local-ci/" + f).join(", ")}`);
+  say(`next: read the files${placeholders.length ? " and fill the placeholders" : ""}, run \`node .agent-team/local-ci/local-ci.mjs${modes.quick ? " --mode quick" : ""}\`, then commit them (a commit is tested with its own copies).`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------------------------------------------------
 function findRepo(a) {
@@ -822,6 +1623,7 @@ async function main() {
   try {
     a = parseArgs(process.argv.slice(2));
     const repo = findRepo(a);
+    if (a.cmd === "init") return cmdInit(a, repo);
     const host = hostConfig(repo);
     if (a.cmd === "verify") return cmdVerify(a, repo, host);
     if (a.cmd === "status") return cmdStatus(host);
@@ -836,4 +1638,4 @@ async function main() {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().then((code) => process.exit(code));
 }
-export { parseArgs, loadConfig, expandMode, testTotals, readHistory, coveringModes, findDockerDesktop };
+export { parseArgs, loadConfig, expandMode, testTotals, readHistory, coveringModes, findDockerDesktop, parseYaml };

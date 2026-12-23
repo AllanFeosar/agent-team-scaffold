@@ -1,5 +1,5 @@
 {
-  "_comment": "Local CI settings: .agent-team/local-ci/local-ci.json. local-ci.mjs (copied as-is) reads this file; ci-run.sh holds the steps and ci-services.sh the services. Fill both from the project's CI workflow (e.g. .github/workflows/*.yml) and keep them in step with it: when the workflow's steps, env or images change, change these too. A commit is tested with the copies of these three files IN THAT COMMIT. Delete this _comment and every optional key you do not use.",
+  "_comment": "Local CI settings: .agent-team/local-ci/local-ci.json. Usually written by `node .agent-team/local-ci/local-ci.mjs init` from the CI workflow; this template is for filling by hand. local-ci.mjs (copied as-is) reads this file; ci-run.sh holds the steps and ci-services.sh the services. Fill both from the project's CI workflow (e.g. .github/workflows/*.yml) and keep them in step with it: when the workflow's steps, env or images change, change these too. A commit is tested with the copies of these three files IN THAT COMMIT. Delete this _comment and every optional key you do not use.",
 
   "name": "<short lowercase project id, e.g. shop — prefixes every container and volume: <name>-lci-run, <name>-lci-src, ...>",
 
