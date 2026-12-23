@@ -3,6 +3,18 @@
 Generated projects record the version they were scaffolded from in `.agent-team/scaffold-version`, so a
 retrofit (SKILL.md step 8) knows which template generation it is diffing against.
 
+## 1.13.1 — 2026-12-23
+
+### Fixed
+- **Local CI: `schedule` failed on Windows.** It passed `-DisallowStartIfOnBatteries` and `-StopIfGoingOnBatteries` to
+  `New-ScheduledTaskSettingsSet`, which has neither (only `-AllowStartIfOnBatteries` and `-DontStopIfGoingOnBatteries`,
+  to turn the defaults off), so no nightly task was ever added. Both behaviours are the defaults; the flags are gone. A
+  Windows-only test now runs every statement of the generated task script except the registration, so a wrong cmdlet
+  or parameter fails the suite instead of only being printed by `--dry-run`.
+- **Local CI: Docker Desktop was only looked for in `%ProgramFiles%\\Docker\\Docker`.** Installed elsewhere (another
+  drive), a run that found Docker stopped could not start it and failed after 5 minutes. It is now also found beside the
+  docker CLI on PATH (`<install>\\resources\\bin\\docker.exe`, the app two folders up).
+
 ## 1.13.0 — 2026-12-23
 
 ### Added

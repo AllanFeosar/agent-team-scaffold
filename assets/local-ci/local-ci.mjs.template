@@ -360,12 +360,22 @@ function docker(args, log, seconds) {
 }
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Where Docker Desktop is installed. The default is %ProgramFiles%\\Docker\\Docker, but it can be installed anywhere (another
+// drive, for one); the docker CLI it puts on PATH lives in <install>\\resources\\bin, so the app is two folders above it.
+function dockerCliPaths() {
+  const r = spawnSync("where", ["docker"], { encoding: "utf8", windowsHide: true });
+  return (r.stdout || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+}
+function findDockerDesktop(cliPaths = [], programFiles = process.env.ProgramFiles || "C:\\Program Files") {
+  const candidates = [path.join(programFiles, "Docker", "Docker", "Docker Desktop.exe"), ...cliPaths.map((p) => path.join(path.dirname(p), "..", "..", "Docker Desktop.exe"))];
+  return candidates.map((p) => path.resolve(p)).find((p) => fs.existsSync(p)) || null;
+}
 async function startDockerIfStopped() {
   if ((await docker(["info"], null, 60)) === 0) return true;
   if (process.env.LOCAL_CI_NO_DOCKER_START === "1") return false;
   try {
     if (process.platform === "win32") {
-      const desktop = [path.join(process.env.ProgramFiles || "C:\\Program Files", "Docker", "Docker", "Docker Desktop.exe")].find((p) => fs.existsSync(p));
+      const desktop = findDockerDesktop(dockerCliPaths());
       if (!desktop) return false;
       spawn(desktop, [], { detached: true, stdio: "ignore", windowsHide: true }).unref();
     } else if (process.platform === "darwin") {
@@ -763,6 +773,8 @@ function cmdStatus(host) {
   return 0;
 }
 
+// Not starting on battery and stopping when the PC goes on battery are New-ScheduledTaskSettingsSet's DEFAULTS (it has
+// only -AllowStartIfOnBatteries and -DontStopIfGoingOnBatteries to turn them off); naming them made the command fail.
 // A nightly run. Windows: a Task Scheduler task that runs only while the user is logged on, may wake the PC, does not
 // start on battery, skips a missed night, and is stopped after the run's time limit plus the longest wait for a turn in
 // the machine queue (so a night when another project runs first still finishes and writes its results). Other
@@ -782,7 +794,7 @@ function cmdSchedule(a, repo, host) {
       : [
           `$a = New-ScheduledTaskAction -Execute ${sq(process.execPath)} -Argument ${sq(arg)} -WorkingDirectory ${sq(repo)}`,
           `$t = New-ScheduledTaskTrigger -Daily -At ${sq(time)}`,
-          `$s = New-ScheduledTaskSettingsSet -WakeToRun -DisallowStartIfOnBatteries -StopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes ${Math.ceil(host.timeLimitMinutes + machineSettings().maxWaitMinutes + 10)}) -MultipleInstances IgnoreNew`,
+          `$s = New-ScheduledTaskSettingsSet -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Minutes ${Math.ceil(host.timeLimitMinutes + machineSettings().maxWaitMinutes + 10)}) -MultipleInstances IgnoreNew`,
           `$p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive`,
           `Register-ScheduledTask -TaskName ${sq(task)} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null`,
         ].join("; ");
@@ -824,4 +836,4 @@ async function main() {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().then((code) => process.exit(code));
 }
-export { parseArgs, loadConfig, expandMode, testTotals, readHistory, coveringModes };
+export { parseArgs, loadConfig, expandMode, testTotals, readHistory, coveringModes, findDockerDesktop };

@@ -214,7 +214,8 @@ test("local CI schedule --dry-run: a Task Scheduler task on Windows, a crontab l
   assert.equal(res.status, 0, res.out);
   if (process.platform === "win32") {
     assert.match(res.out, /Register-ScheduledTask -TaskName 'demo local CI'/);
-    assert.match(res.out, /-WakeToRun -DisallowStartIfOnBatteries/);
+    assert.match(res.out, /New-ScheduledTaskSettingsSet -WakeToRun -ExecutionTimeLimit/);
+    assert.doesNotMatch(res.out, /OnBatteries/, "not starting on battery and stopping on battery are the defaults; the cmdlet has no flag to ask for them");
     assert.match(res.out, /--nightly --mode full/);
     assert.match(res.out, /-At '02:30'/);
   } else {
@@ -362,4 +363,34 @@ test("status shows the machine queue; schedule's stop time leaves room for the w
   const st = lci(r, ["status"]);
   assert.match(st.out, /machine queue \(capacity 2, memory floor 4 GB, free now 64\.0 GB\):\n {2}running {2}other full \(weight 2\) of HEAD/);
   if (process.platform === "win32") assert.match(lci(r, ["schedule", "--dry-run"]).out, /-ExecutionTimeLimit \(New-TimeSpan -Minutes 360\)/);
+});
+
+// ---- 1.13.1: Windows fixes ----
+test("schedule on Windows: the generated task script really runs (every cmdlet and parameter exists); only registering is skipped", { skip: process.platform !== "win32" }, () => {
+  const r = makeRepo();
+  const ps = lci(r, ["schedule", "--dry-run"]).out.trim();
+  const parts = ps.split("; ");
+  assert.match(parts.pop(), /^Register-ScheduledTask /, "the last statement registers the task");
+  const check = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference = 'Stop'; ${parts.join("; ")}; 'battery: ' + $s.DisallowStartIfOnBatteries + ' ' + $s.StopIfGoingOnBatteries + ', wake: ' + $s.WakeToRun`], { encoding: "utf8", timeout: 60000 });
+  assert.equal(check.status, 0, check.stderr || check.stdout);
+  assert.match(check.stdout, /battery: True True, wake: True/, "no start on battery and stop on battery come from the defaults");
+});
+
+test("Docker Desktop is found beside the docker CLI, wherever it is installed, and in Program Files", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lci-dd-"));
+  const mod = path.join(tmp, "local-ci.mjs");
+  fs.copyFileSync(path.join(ASSETS, "local-ci.mjs.template"), mod);
+  const { findDockerDesktop } = await import(pathToFileURL(mod).href);
+  const install = path.join(tmp, "D", "Docker", "Docker");
+  fs.mkdirSync(path.join(install, "resources", "bin"), { recursive: true });
+  const cli = path.join(install, "resources", "bin", "docker.exe");
+  fs.writeFileSync(cli, "");
+  const nowhere = path.join(tmp, "no-program-files");
+  assert.equal(findDockerDesktop([cli], nowhere), null, "no app yet");
+  fs.writeFileSync(path.join(install, "Docker Desktop.exe"), "");
+  assert.equal(findDockerDesktop([path.join(install, "resources", "bin", "docker"), cli], nowhere), path.resolve(install, "Docker Desktop.exe"));
+  const pf = path.join(tmp, "PF");
+  fs.mkdirSync(path.join(pf, "Docker", "Docker"), { recursive: true });
+  fs.writeFileSync(path.join(pf, "Docker", "Docker", "Docker Desktop.exe"), "");
+  assert.equal(findDockerDesktop([], pf), path.resolve(pf, "Docker", "Docker", "Docker Desktop.exe"));
 });
