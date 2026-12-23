@@ -3,6 +3,33 @@
 Generated projects record the version they were scaffolded from in `.agent-team/scaffold-version`, so a
 retrofit (SKILL.md step 8) knows which template generation it is diffing against.
 
+## 1.13.0 — 2026-12-23
+
+### Added
+- **Local CI (optional, `assets/local-ci/`, SKILL.md step 7b, [references/LOCAL-CI.md](references/LOCAL-CI.md)).** The
+  project's CI job, run on the developer's machine in throwaway containers against a COMMITTED tree, so a failure is
+  found before the push. Built from a working per-project tool and made generic:
+  - `local-ci.mjs` is copied as-is (Node builtins, Windows, macOS and Linux). Everything per project is in
+    `local-ci.json` (name, images, the steps each mode must produce, test steps, dependency folders to keep) and
+    `ci-run.sh` / `ci-services.sh`, filled from the project's workflow file.
+  - It archives the commit (`git archive`), never the working tree, and never changes the checkout. A commit is tested
+    with the `ci-run.sh`, `ci-services.sh` and `local-ci.json` IN THAT COMMIT, the way a hosted CI reads its workflow.
+  - A tree that passed a mode is not run again (`--force` runs it); a mode that runs every step of another covers it.
+    A listed step that did not run fails the run, and so does a test step whose log has no test totals (Vitest/Bun,
+    Jest, pytest and gotestsum are read; other runners take a pattern).
+  - Only `<name>-lci-*` containers and volumes; the source volume keeps dependency folders so installs are fast. A
+    `services` step starts a pinned Docker-in-Docker container running `ci-services.sh`, whose network the steps share.
+  - One run at a time (exit 2), refusal on low disk or when Docker does not start (it starts Docker Desktop on Windows
+    and macOS), a time limit, `latest.txt`, `history.csv` and per-step logs outside the checkout.
+  - `--nightly` tests `queue.txt` in order and removes each ref that passed; `schedule` adds a Task Scheduler task on
+    Windows (logged-on only, may wake the PC, not on battery, 4-hour stop) or prints the crontab line elsewhere.
+  - `verify [ref]` exits 0 only if that ref's tree already passed. `githooks-pre-push.template` uses it to refuse a
+    push whose tree has not passed, in a second, naming the command to run.
+- **Orchestrator:** `.agent-team/local-ci/` is sealed and closed to agents like a gate config (it defines what
+  "passed" means). `lint` reports placeholders left in the scripts, unpinned images, a services step without a services
+  image and a missing pre-push hook. `status` prints the last local CI result and whether HEAD's tree has passed.
+  `audit` suggests local CI when the project has a hosted workflow and no local twin.
+
 ## 1.12.0 — 2026-12-23
 
 Measured over 16 days in two projects on 1.11.0 (about 200 subagent runs, 125 commits) and one headless run on a

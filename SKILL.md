@@ -349,6 +349,20 @@ open there would silently disable it. Save the scripts into `.claude/hooks/`
 (not to be confused with `.agent-team/`, which holds the provider-agnostic
 orchestrator itself).
 
+### 7b. Offer local CI (optional)
+When the project has a hosted CI workflow, offer to run its job locally, in
+throwaway containers, against a committed tree, so a failure is found before
+the push. Copy [assets/local-ci/local-ci.mjs.template](assets/local-ci/local-ci.mjs.template)
+as-is to `.agent-team/local-ci/local-ci.mjs`, then fill `local-ci.json`,
+`ci-run.sh` and (only for a mode with services) `ci-services.sh` from the
+templates beside it **by reading the workflow file**: the same steps, env and
+pinned images, never a guess. Offer the pre-push hook
+([assets/local-ci/githooks-pre-push.template](assets/local-ci/githooks-pre-push.template))
+and the matching AGENTS.md risk row. The folder is sealed like a gate config;
+`lint` reports placeholders and unpinned images. Then run the quick mode once
+and compare its steps and test totals with a hosted run of the same commit.
+Full guide: [references/LOCAL-CI.md](references/LOCAL-CI.md).
+
 ### 8. Retrofitting an already-scaffolded project
 This skill changes over time — new steps get added after a project already
 ran an earlier version (e.g. step 5's provider-agnostic orchestrator and

@@ -2249,3 +2249,48 @@ test("AGENTS template: the orchestrating session does not watch running speciali
   assert.match(t, /\*\*Do not watch a running specialist\.\*\*/);
   assert.match(t, /two to four specialists per wave/);
 });
+
+// ---- local CI integration ----
+const LCI = path.join(REPO, "assets", "local-ci");
+const addLocalCi = (p, cfg = {}) => {
+  const d = path.join(p.dir, ".agent-team", "local-ci");
+  fs.mkdirSync(d, { recursive: true });
+  fs.copyFileSync(path.join(LCI, "local-ci.mjs.template"), path.join(d, "local-ci.mjs"));
+  fs.copyFileSync(path.join(LCI, "ci-run.sh.template"), path.join(d, "ci-run.sh"));
+  const results = path.join(p.home, "lci-results");
+  fs.writeFileSync(path.join(d, "local-ci.json"), JSON.stringify({ name: "demo", image: "node:22@sha256:abcdef0", modes: { quick: ["install", "unit"] }, resultsDir: results, ...cfg }));
+  return { d, results };
+};
+
+test("local CI: the folder is sealed and closed to agents; lint reports placeholders, unpinned images and a missing pre-push hook", () => {
+  const p = makeProject();
+  const { d } = addLocalCi(p, { image: "node:22" });
+  seal(p);
+  const write = hook(p, "PreToolUse", { tool_name: "Write", tool_input: { file_path: path.join(d, "ci-run.sh") }, agent_id: "a1", agent_type: "worker", cwd: p.dir });
+  assert.equal(write.status, 2);
+  assert.match(write.out, /ci-run\.sh is protected/);
+  fs.appendFileSync(path.join(d, "ci-run.sh"), "\necho edited\n");
+  assert.match(run(p, ["integrity"]).out, /changed: \.agent-team\/local-ci\/ci-run\.sh/);
+  const out = run(p, ["lint"]).out;
+  assert.match(out, /\[error\] \.agent-team\/local-ci\/ci-run\.sh still has \d+ placeholder line\(s\), e\.g\. "step install \. <install command/);
+  assert.match(out, /\[warn\] \.agent-team\/local-ci\/local-ci\.json: "image" \(node:22\) is not pinned by digest/);
+  assert.match(out, /\[info\] local CI is set up but no pre-push hook runs `local-ci\.mjs verify`/);
+});
+
+test("status shows the last local CI result and whether HEAD's tree passed; audit suggests local CI for a hosted workflow", () => {
+  const p = makeProject();
+  fs.mkdirSync(path.join(p.dir, ".github", "workflows"), { recursive: true });
+  fs.writeFileSync(path.join(p.dir, ".github", "workflows", "ci.yml"), "on: push\n");
+  assert.ok(JSON.parse(run(p, ["audit", "--json"]).out).findings.some((f) => /CI runs only on the hosted service/.test(f.problem)));
+  const { results } = addLocalCi(p);
+  assert.ok(!JSON.parse(run(p, ["audit", "--json"]).out).findings.some((f) => /CI runs only on the hosted service/.test(f.problem)));
+  assert.match(run(p, ["status"]).out, /local CI: set up, never run/);
+  fs.mkdirSync(results, { recursive: true });
+  const tree = git(p.dir, "rev-parse", "HEAD^{tree}").trim();
+  fs.writeFileSync(path.join(results, "history.csv"), `"time","ref","commit","tree","mode","result","seconds","passed","failed","skipped","failed_steps"\n"2026-12-01T01:00:00","HEAD","","${tree}","quick","PASS","60","10","0","0",""\n`);
+  assert.match(run(p, ["status"]).out, /local CI: last run PASS \(quick, tree [0-9a-f]{8}, 2026-12-01T01:00:00\); HEAD's tree has passed/);
+  fs.writeFileSync(path.join(p.dir, "new.txt"), "x");
+  git(p.dir, "add", "-A");
+  git(p.dir, "commit", "-qm", "next");
+  assert.match(run(p, ["status"]).out, /HEAD's tree has NOT passed/);
+});

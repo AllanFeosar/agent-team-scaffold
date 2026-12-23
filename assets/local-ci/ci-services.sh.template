@@ -1,0 +1,42 @@
+#!/bin/sh
+# Runs inside the Docker-in-Docker container (servicesImage) with the tested commit in /src, for a mode whose steps
+# include "services". Starts what the CI workflow's `services:` (or its compose setup) starts, publishing each port on
+# this container, which the steps container shares as localhost. Exit non-zero if anything is missing; the runner
+# reports the services step as failed. Pin every image by digest, as in the workflow.
+#
+# Fill the <...> parts from the project's CI workflow, then delete the examples you do not use.
+set -u
+
+n=0
+until docker info >/dev/null 2>&1; do
+  n=$((n + 1))
+  [ "$n" -ge 120 ] && { echo "the inner Docker did not start"; exit 1; }
+  sleep 1
+done
+
+healthy() { # container: wait for its health check
+  i=0
+  while [ "$i" -lt 120 ]; do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null)" = healthy ] && return 0
+    i=$((i + 1))
+    sleep 1
+  done
+  echo "$1 did not become healthy"
+  return 1
+}
+
+# Example: Postgres. fsync off is safe here: the data is thrown away after the run.
+# docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=app_test \
+#   --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20 \
+#   postgres@sha256:<digest> -c fsync=off -c synchronous_commit=off || exit 1
+# Example: Redis.
+# docker run -d --name redis -p 6379:6379 --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10 \
+#   redis@sha256:<digest> || exit 1
+# for c in postgres redis; do healthy "$c" || exit 1; done
+
+# Example: services from the project's own compose files (paths relative to /src).
+# cd /src || exit 1
+# docker compose -f <compose file> up -d --wait --wait-timeout 420 <service ...> || exit 1
+
+<start this project's services here>
+docker ps --format '{{.Names}} {{.Status}}'

@@ -1,0 +1,28 @@
+{
+  "_comment": "Local CI settings: .agent-team/local-ci/local-ci.json. local-ci.mjs (copied as-is) reads this file; ci-run.sh holds the steps and ci-services.sh the services. Fill both from the project's CI workflow (e.g. .github/workflows/*.yml) and keep them in step with it: when the workflow's steps, env or images change, change these too. A commit is tested with the copies of these three files IN THAT COMMIT. Delete this _comment and every optional key you do not use.",
+
+  "name": "<short lowercase project id, e.g. shop — prefixes every container and volume: <name>-lci-run, <name>-lci-src, ...>",
+
+  "image": "<the image the CI job runs in, pinned by digest, e.g. node:22-bookworm@sha256:... or python:3.12-bookworm@sha256:... — needs bash, find and tar>",
+  "servicesImage": "<optional — only when a mode lists a \"services\" step: a Docker-in-Docker image pinned by digest, e.g. docker:dind@sha256:...; ci-services.sh starts the databases and other services inside it, and the steps container joins its network>",
+
+  "modes": {
+    "quick": ["install", "lint", "typecheck", "unit"],
+    "full": ["@quick", "services", "migrate", "integration", "build"]
+  },
+  "_modes": "Each mode lists the step names ci-run.sh must report (in /out/steps.tsv) for that mode; a listed step that did not run is a FAIL. \"@quick\" means every step of quick. \"services\" is not in ci-run.sh: it is the runner starting servicesImage and running ci-services.sh. Rename, add and remove steps to match the CI workflow.",
+  "defaultMode": "quick",
+
+  "testSteps": ["unit", "integration*"],
+  "_testSteps": "Steps whose log must show test totals; a test step with none is a FAIL, so a run that found zero tests cannot pass. * matches anything.",
+  "testTotals": "auto",
+  "_testTotals": "\"auto\" reads Vitest/Bun, Jest, pytest and gotestsum summaries. For another runner give a list: [{ \"line\": \"<regex for the summary line, group 1 = the counts>\", \"count\": \"(\\\\d+) (passed|failed|skipped)\" }].",
+
+  "keepDirs": ["node_modules"],
+  "_keepDirs": "Dependency folder names (at any depth) kept in the <name>-lci-src volume between runs so installs are fast, e.g. node_modules, .venv, vendor. Everything else is replaced by the tested commit.",
+
+  "minFreeGb": 10,
+  "timeLimitMinutes": 230,
+  "resultsDir": "<optional — default ~/.agent-team/local-ci/<name>: latest.txt, history.csv, queue.txt and runs/ live here, outside the checkout>",
+  "schedule": { "time": "01:00", "mode": "full" }
+}

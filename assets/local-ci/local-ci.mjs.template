@@ -1,0 +1,645 @@
+#!/usr/bin/env node
+// Local CI: runs this project's CI steps on this machine, in throwaway containers, against a COMMITTED tree.
+// Copied into the project as-is (.agent-team/local-ci/local-ci.mjs). Everything that differs per project lives in
+// .agent-team/local-ci/local-ci.json (name, images, the steps each mode must produce) and the two scripts beside it:
+// ci-run.sh (the steps, mirroring the project's CI workflow) and ci-services.sh (databases and other services, only for
+// a mode that lists a "services" step). Node builtins only, no install step.
+//
+//   node .agent-team/local-ci/local-ci.mjs [--mode quick|full|<mode>] [--ref <commit|tree>] [--force] [--repo <path>]
+//   node .agent-team/local-ci/local-ci.mjs --nightly            test the queue (results/queue.txt) in order, else HEAD
+//   node .agent-team/local-ci/local-ci.mjs verify [ref] [--mode m]   exit 0 if that ref's tree already passed
+//   node .agent-team/local-ci/local-ci.mjs status               the last result and recent history
+//   node .agent-team/local-ci/local-ci.mjs schedule [--time 01:00] [--mode m] [--remove] [--dry-run]
+//
+// What it guarantees:
+// - It tests a commit (`git archive`), never uncommitted files, and never changes the checkout.
+// - Each commit is tested with the ci-run.sh, ci-services.sh and local-ci.json OF THAT COMMIT when it has them, the way a
+//   hosted CI reads its workflow from the commit it runs, so an old commit is not tested against today's steps.
+// - A tree that already passed a mode is not run again (--force runs it anyway): the tree id, not the commit, is the key,
+//   so a rebase or amend that changes no file costs nothing.
+// - A step the mode expects that did not run is a FAIL, and a test step whose log has no test totals is a FAIL: a step
+//   that silently ran zero tests must not read as green.
+// - It creates and removes only containers and volumes named <name>-lci-*. The source volume (<name>-lci-src) is kept so
+//   dependency folders (keepDirs) survive between runs and installs are fast.
+// - One run at a time (a lock file); it refuses to start with too little free disk or when Docker does not come up.
+// Exit codes: 0 pass (or already passed), 1 fail or refused, 2 another run holds the lock.
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_REL = ".agent-team/local-ci/local-ci.json";
+const RUN_REL = ".agent-team/local-ci/ci-run.sh";
+const SERVICES_REL = ".agent-team/local-ci/ci-services.sh";
+// LOCAL_CI_DOCKER replaces the docker CLI (a command, or a JSON array such as ["node","fake-docker.mjs"]) so the logic can
+// be tried without Docker; LOCAL_CI_MIN_FREE_GB and LOCAL_CI_NO_DOCKER_START exist for the same reason.
+const DOCKER = (() => {
+  const v = process.env.LOCAL_CI_DOCKER;
+  if (!v) return ["docker"];
+  return v.trim().startsWith("[") ? JSON.parse(v) : [v];
+})();
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Arguments and configuration
+// ---------------------------------------------------------------------------------------------------------------------
+function parseArgs(argv) {
+  const a = { cmd: "run", mode: null, ref: null, repo: null, force: false, nightly: false, time: null, remove: false, dryRun: false };
+  const rest = [...argv];
+  if (rest[0] && !rest[0].startsWith("-")) a.cmd = rest.shift();
+  if (!["run", "verify", "status", "schedule"].includes(a.cmd)) throw new Error(`unknown command "${a.cmd}" (run, verify, status, schedule)`);
+  const value = (k) => {
+    const v = rest.shift();
+    if (v === undefined || v.startsWith("--")) throw new Error(`${k} needs a value`);
+    return v;
+  };
+  while (rest.length) {
+    const k = rest.shift();
+    if (k === "--mode") a.mode = value(k);
+    else if (k === "--ref") a.ref = value(k);
+    else if (k === "--repo") a.repo = value(k);
+    else if (k === "--time") a.time = value(k);
+    else if (k === "--force") a.force = true;
+    else if (k === "--nightly") a.nightly = true;
+    else if (k === "--remove") a.remove = true;
+    else if (k === "--dry-run") a.dryRun = true;
+    else if (a.cmd === "verify" && !a.ref && !k.startsWith("-")) a.ref = k;
+    else throw new Error(`unknown argument "${k}"`);
+  }
+  return a;
+}
+
+function git(repo, args, opts = {}) {
+  const r = spawnSync("git", ["-C", repo, ...args], { encoding: opts.encoding === null ? null : "utf8", maxBuffer: 200 * 1024 * 1024 });
+  return r.status === 0 ? r.stdout : null;
+}
+const resolveId = (repo, spec) => {
+  const out = git(repo, ["rev-parse", "--verify", "--quiet", spec]);
+  return out ? out.trim() : null;
+};
+// A file as it is in the tested commit or tree, or null when it is not there.
+const fileAt = (repo, rev, rel) => git(repo, ["show", `${rev}:${rel}`]);
+
+const NAME_RE = /^[a-z0-9][a-z0-9_.-]{0,40}$/;
+const PLACEHOLDER_RE = /<[a-z][^<>\n]*>/i;
+function loadConfig(text, where) {
+  let c;
+  try {
+    c = JSON.parse(text);
+  } catch (e) {
+    throw new Error(`${where} is not valid JSON (${e.message})`);
+  }
+  const problems = [];
+  if (!NAME_RE.test(String(c.name || ""))) problems.push(`"name" must be lowercase letters, digits, '.', '_' or '-' (it prefixes every container and volume)`);
+  if (!c.image || PLACEHOLDER_RE.test(c.image)) problems.push(`"image" is missing or still a placeholder`);
+  if (!c.modes || typeof c.modes !== "object" || !Object.keys(c.modes).length) problems.push(`"modes" must name at least one mode and the steps it must produce`);
+  for (const [m, steps] of Object.entries(c.modes || {})) if (!Array.isArray(steps) || !steps.length) problems.push(`mode "${m}" has no steps`);
+  if (problems.length) throw new Error(`${where}: ${problems.join("; ")}`);
+  const home = (p) => (p && p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p);
+  return {
+    name: c.name,
+    image: c.image,
+    servicesImage: c.servicesImage || null,
+    modes: c.modes,
+    defaultMode: c.defaultMode || Object.keys(c.modes)[0],
+    testSteps: Array.isArray(c.testSteps) ? c.testSteps : [],
+    testTotals: c.testTotals || "auto",
+    keepDirs: Array.isArray(c.keepDirs) ? c.keepDirs.filter((d) => /^[\w.-]+$/.test(d)) : ["node_modules"],
+    minFreeGb: Number(process.env.LOCAL_CI_MIN_FREE_GB ?? c.minFreeGb ?? 10),
+    timeLimitMinutes: Number(c.timeLimitMinutes || 230),
+    resultsDir: path.resolve(home(c.resultsDir) || path.join(os.homedir(), ".agent-team", "local-ci", c.name)),
+    schedule: c.schedule || {},
+  };
+}
+
+// "@quick" inside a mode's list means "every step of quick, here".
+function expandMode(cfg, mode, seen = []) {
+  if (!cfg.modes[mode]) return null;
+  if (seen.includes(mode)) throw new Error(`modes refer to each other in a loop: ${[...seen, mode].join(" -> ")}`);
+  const out = [];
+  for (const s of cfg.modes[mode]) {
+    if (typeof s === "string" && s.startsWith("@")) out.push(...(expandMode(cfg, s.slice(1), [...seen, mode]) || []));
+    else out.push(String(s));
+  }
+  return [...new Set(out)];
+}
+
+const globRe = (g) => new RegExp("^" + g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Test totals: a test step's log must say how many tests ran.
+// ---------------------------------------------------------------------------------------------------------------------
+const AUTO_TOTALS = [
+  // Vitest / Bun: " Tests  12 passed | 1 skipped (13)"
+  { line: "\\bTests\\s+(\\d.*)\\(\\d+\\)\\s*$", count: "(\\d+) (passed|failed|skipped|todo)" },
+  // Jest: "Tests:       1 failed, 2 skipped, 40 passed, 43 total"
+  { line: "^\\s*Tests:\\s+(.*)$", count: "(\\d+) (passed|failed|skipped|todo|pending)" },
+  // pytest: "===== 40 passed, 2 skipped in 3.21s ====="
+  { line: "^=+ (.*\\d+ (?:passed|failed|errors?|skipped).*) in [\\d.]+s", count: "(\\d+) (passed|failed|skipped|errors?|xfailed|xpassed|deselected)" },
+  // Go (`go test -json` summarised by gotestsum): "DONE 120 tests, 3 skipped, 1 failure in 4.2s"
+  { line: "^DONE (\\d+ tests?.*) in ", count: "(\\d+) (tests?|skipped|failures?|errors?)" },
+];
+const KIND = { passed: "passed", xpassed: "passed", failed: "failed", error: "failed", errors: "failed", failure: "failed", failures: "failed", skipped: "skipped", todo: "skipped", pending: "skipped", xfailed: "skipped", deselected: null, test: "total", tests: "total" };
+function testTotals(text, spec = "auto") {
+  const patterns = (spec === "auto" ? AUTO_TOTALS : spec).map((p) => ({ line: new RegExp(p.line), count: new RegExp(p.count, "g") }));
+  const t = { passed: 0, failed: 0, skipped: 0, lines: 0 };
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const line = raw.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    for (const p of patterns) {
+      const m = line.match(p.line);
+      if (!m) continue;
+      t.lines++;
+      let total = null;
+      for (const c of (m[1] ?? m[0]).matchAll(p.count)) {
+        const word = String(c[2] || "").toLowerCase();
+        const kind = KIND[word] ?? word;
+        if (kind === "total") total = Number(c[1]);
+        else if (kind in t) t[kind] += Number(c[1]);
+      }
+      if (total !== null) t.passed += Math.max(0, total - t.failed - t.skipped); // "DONE n tests" counts all of them
+      break;
+    }
+  }
+  return t;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Docker, disk, lock
+// ---------------------------------------------------------------------------------------------------------------------
+function docker(args, log, seconds) {
+  return new Promise((resolve) => {
+    let fd = null;
+    try {
+      if (log) fd = fs.openSync(log, "a");
+    } catch {
+      fd = null;
+    }
+    let child;
+    try {
+      child = spawn(DOCKER[0], [...DOCKER.slice(1), ...args], { stdio: ["ignore", fd ?? "ignore", fd ?? "ignore"], windowsHide: true });
+    } catch {
+      if (fd !== null) fs.closeSync(fd);
+      return resolve(127);
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+      resolve(124);
+    }, Math.max(1, seconds) * 1000);
+    child.on("error", () => {
+      clearTimeout(timer);
+      if (fd !== null) fs.closeSync(fd);
+      resolve(127);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (fd !== null) fs.closeSync(fd);
+      resolve(code ?? 1);
+    });
+  });
+}
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function startDockerIfStopped() {
+  if ((await docker(["info"], null, 60)) === 0) return true;
+  if (process.env.LOCAL_CI_NO_DOCKER_START === "1") return false;
+  try {
+    if (process.platform === "win32") {
+      const desktop = [path.join(process.env.ProgramFiles || "C:\\Program Files", "Docker", "Docker", "Docker Desktop.exe")].find((p) => fs.existsSync(p));
+      if (!desktop) return false;
+      spawn(desktop, [], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    } else if (process.platform === "darwin") {
+      spawn("open", ["-a", "Docker"], { detached: true, stdio: "ignore" }).unref();
+    } else {
+      return false; // a Linux daemon is a system service: starting it needs root, so say so instead
+    }
+  } catch {
+    return false;
+  }
+  for (const until = Date.now() + 5 * 60000; Date.now() < until; ) {
+    await pause(10000);
+    if ((await docker(["info"], null, 60)) === 0) return true;
+  }
+  return false;
+}
+
+// The folders whose drives must have room: the results folder, and where Docker keeps its disks.
+function dockerDataPaths() {
+  if (process.platform === "win32") {
+    const r = spawnSync("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss", "/s"], { encoding: "utf8" });
+    const out = [];
+    for (const block of (r.stdout || "").split(/\r?\n\s*\r?\n/)) {
+      if (!/DistributionName\s+REG_SZ\s+docker-desktop/i.test(block)) continue;
+      const m = block.match(/BasePath\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
+      if (m) out.push(m[1].trim().replace(/^\\\\\?\\/, ""));
+    }
+    return out.length ? out : [process.env.LOCALAPPDATA || os.homedir()];
+  }
+  return ["/var/lib/docker"].filter((p) => fs.existsSync(p));
+}
+function lowDisk(cfg) {
+  const out = [];
+  for (const p of [cfg.resultsDir, ...dockerDataPaths()]) {
+    try {
+      const s = fs.statfsSync(p);
+      const free = (s.bavail * s.bsize) / 1024 ** 3;
+      if (free < cfg.minFreeGb) out.push(`${p} has ${free.toFixed(1)} GB free, needs ${cfg.minFreeGb} GB`);
+    } catch {
+      /* cannot tell: do not refuse on it */
+    }
+  }
+  return out;
+}
+
+// One run at a time. The lock file holds the pid; a lock left by a process that no longer exists is taken over.
+function takeLock(file) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = fs.openSync(file, "wx");
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      return true;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      const pid = Number(fs.readFileSync(file, "utf8").trim());
+      let alive = false;
+      try {
+        alive = pid > 0 && process.kill(pid, 0);
+      } catch (err) {
+        alive = err.code === "EPERM";
+      }
+      if (alive) return false;
+      fs.rmSync(file, { force: true });
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Results: latest.txt (this run, line by line), history.csv (one row per run), runs/<time>-<tree>-<mode>/ (logs)
+// ---------------------------------------------------------------------------------------------------------------------
+const HISTORY_COLS = ["time", "ref", "commit", "tree", "mode", "result", "seconds", "passed", "failed", "skipped", "failed_steps"];
+function readHistory(file) {
+  if (!fs.existsSync(file)) return [];
+  const rows = [];
+  const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
+  const cells = (l) => {
+    const out = [];
+    let cur = "";
+    let quoted = false;
+    for (let i = 0; i < l.length; i++) {
+      const ch = l[i];
+      if (quoted) {
+        if (ch === '"' && l[i + 1] === '"') (cur += '"'), i++;
+        else if (ch === '"') quoted = false;
+        else cur += ch;
+      } else if (ch === '"') quoted = true;
+      else if (ch === ",") out.push(cur), (cur = "");
+      else cur += ch;
+    }
+    out.push(cur);
+    return out;
+  };
+  const head = cells(lines[0] || "");
+  for (const l of lines.slice(1)) {
+    const c = cells(l);
+    rows.push(Object.fromEntries(head.map((h, i) => [h, c[i] ?? ""])));
+  }
+  return rows;
+}
+function addHistory(file, row) {
+  const q = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  if (!fs.existsSync(file)) fs.writeFileSync(file, HISTORY_COLS.map(q).join(",") + "\n");
+  fs.appendFileSync(file, HISTORY_COLS.map((k) => q(row[k])).join(",") + "\n");
+}
+const stamp = (d = new Date()) => {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+};
+const isoLocal = (d = new Date()) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+
+// A mode "covers" another when it runs every step the other does (full covers quick), so a full pass satisfies quick.
+function coveringModes(cfg, mode) {
+  const want = expandMode(cfg, mode) || [];
+  return Object.keys(cfg.modes).filter((m) => (expandMode(cfg, m) || []).length && want.every((s) => expandMode(cfg, m).includes(s)));
+}
+function passedBefore(history, cfg, tree, mode) {
+  const ok = coveringModes(cfg, mode);
+  return history.filter((r) => r.tree === tree && r.result === "PASS" && ok.includes(r.mode)).pop() || null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// One ref
+// ---------------------------------------------------------------------------------------------------------------------
+// Empties the source volume except the dependency folders (keepDirs, at any depth), then unpacks the commit into it.
+const PREP = 'set -u; cd /src || exit 9; a=(); for d in "$@"; do a+=(-name "$d" -prune -o); done; find . -mindepth 1 ${a[@]+"${a[@]}"} \\( -type f -o -type l \\) -exec rm -f {} +; tar -xf /ci/src.tar -C /src';
+
+function makeRunner(repo, host, mode, opts) {
+  const R = host.resultsDir;
+  const work = path.join(R, "work");
+  const latest = path.join(R, "latest.txt");
+  const historyFile = path.join(R, "history.csv");
+  const names = { run: `${host.name}-lci-run`, svc: `${host.name}-lci-services`, svcVol: `${host.name}-lci-services`, src: `${host.name}-lci-src` };
+  const deadline = Date.now() + host.timeLimitMinutes * 60000;
+  const left = () => Math.max(1, Math.floor((deadline - Date.now()) / 1000));
+  const report = [];
+  const say = (line) => {
+    console.log(line);
+    report.push(line);
+    fs.writeFileSync(latest, report.join("\n") + "\n");
+  };
+  const removeLeftovers = async () => {
+    await docker(["rm", "-f", names.run], null, 120);
+    await docker(["rm", "-f", "-v", names.svc], null, 120);
+    await docker(["volume", "rm", "-f", names.svcVol], null, 120);
+  };
+
+  async function testRef(ref) {
+    const commit = resolveId(repo, `${ref}^{commit}`); // empty for a bare tree id
+    const tree = resolveId(repo, `${ref}^{tree}`);
+    say("");
+    say(`== ${mode} checks of ${ref} (${isoLocal().replace("T", " ").slice(0, 16)})`);
+    if (!tree) {
+      say(`FAIL: '${ref}' is not a commit or tree in ${repo}`);
+      return false;
+    }
+    say(`commit ${commit || ""}`);
+    say(`tree   ${tree}`);
+    const from = commit || tree;
+    // The tested commit's own CI definition, else the working copy's.
+    let cfg = host;
+    const cfgText = fileAt(repo, from, CONFIG_REL);
+    if (cfgText) {
+      try {
+        cfg = { ...loadConfig(cfgText, `${CONFIG_REL} in ${from.slice(0, 8)}`), name: host.name, resultsDir: host.resultsDir, minFreeGb: host.minFreeGb, timeLimitMinutes: host.timeLimitMinutes };
+      } catch (e) {
+        say(`FAIL: ${e.message}`);
+        return false;
+      }
+    }
+    const expected = expandMode(cfg, mode);
+    if (!expected) {
+      say(`FAIL: no mode "${mode}" in ${CONFIG_REL} (modes: ${Object.keys(cfg.modes).join(", ")})`);
+      return false;
+    }
+    const none = { passed: 0, failed: 0, skipped: 0 };
+    const row = (result, seconds, totals, failed) => addHistory(historyFile, { time: isoLocal(), ref, commit: commit || "", tree, mode, result, seconds, ...totals, failed_steps: failed.join(" ") });
+    if (!opts.force) {
+      const before = passedBefore(readHistory(historyFile), cfg, tree, mode);
+      if (before) {
+        say(`PASS (not run again): this tree passed ${before.mode} on ${before.time}. Use --force to run it again.`);
+        return true;
+      }
+    }
+    const start = Date.now();
+    const low = lowDisk(host);
+    if (low.length) {
+      say(`FAIL: refused to start, not enough free disk space: ${low.join("; ")}`);
+      row("FAIL", 0, none, ["disk-space"]);
+      return false;
+    }
+    if (!(await startDockerIfStopped())) {
+      say("FAIL: Docker is not running and did not start within 5 minutes.");
+      row("FAIL", 0, none, ["docker"]);
+      return false;
+    }
+
+    const run = path.join(R, "runs", `${stamp()}-${tree.slice(0, 8)}-${mode}`);
+    fs.mkdirSync(run, { recursive: true });
+    say(`logs   ${run}`);
+    const usesServices = expected.includes("services");
+    const done = {};
+    const notes = [];
+    try {
+      await removeLeftovers();
+      for (const [rel, file, needed] of [[RUN_REL, "ci-run.sh", true], [SERVICES_REL, "ci-services.sh", usesServices]]) {
+        const text = fileAt(repo, from, rel) ?? (fs.existsSync(path.join(repo, rel)) ? fs.readFileSync(path.join(repo, rel), "utf8") : null);
+        if (!text) {
+          if (needed) throw new Error(`${rel} is missing (in the commit and in the working copy)`);
+          continue;
+        }
+        fs.writeFileSync(path.join(work, file), text.replace(/\r\n/g, "\n"));
+      }
+      if (git(repo, ["archive", "--format=tar", "-o", path.join(work, "src.tar"), from]) === null) throw new Error("git archive failed");
+
+      const mounts = ["-v", `${names.src}:/src`, "-v", `${work}:/ci:ro`, "-v", `${run}:/out`];
+      const base = ["run", "--rm", "--name", names.run, ...mounts];
+      const rc = await docker([...base, cfg.image, "bash", "-c", PREP, "prep", ...cfg.keepDirs], path.join(run, "source.log"), left());
+      done.source = { rc, seconds: 0 };
+      if (rc !== 0) throw new Error("could not put the source into the volume (the image needs bash, find and tar)");
+
+      let network = [];
+      if (usesServices) {
+        if (!cfg.servicesImage) throw new Error(`mode "${mode}" has a services step but ${CONFIG_REL} names no servicesImage`);
+        const clock = Date.now();
+        const log = path.join(run, "services.log");
+        let s = await docker(["run", "-d", "--privileged", "--name", names.svc, "-e", "DOCKER_TLS_CERTDIR=", "-v", `${names.svcVol}:/var/lib/docker`, "-v", `${names.src}:/src`, "-v", `${work}:/ci:ro`, cfg.servicesImage, "dockerd", "--host=unix:///var/run/docker.sock"], log, left());
+        if (s === 0) s = await docker(["exec", names.svc, "sh", "/ci/ci-services.sh"], log, left());
+        done.services = { rc: s, seconds: Math.round((Date.now() - clock) / 1000) };
+        network = ["--network", `container:${names.svc}`];
+      }
+      const main = await docker([...base, ...network, cfg.image, "bash", "/ci/ci-run.sh", mode], path.join(run, "container.log"), left());
+      if (main === 124) notes.push(`Stopped at the ${host.timeLimitMinutes} minute limit.`);
+      if (main === 127) notes.push("the docker command could not be started");
+    } catch (e) {
+      notes.push(e.message);
+    } finally {
+      await removeLeftovers();
+    }
+
+    const tsv = path.join(run, "steps.tsv");
+    if (fs.existsSync(tsv)) {
+      for (const line of fs.readFileSync(tsv, "utf8").split(/\r?\n/).filter(Boolean)) {
+        const [n, rc, secs] = line.split("\t");
+        done[n] = { rc: Number(rc), seconds: Number(secs) || 0 };
+      }
+    }
+    const failed = [];
+    const totals = { passed: 0, failed: 0, skipped: 0 };
+    const testStep = (n) => cfg.testSteps.some((g) => globRe(g).test(n));
+    for (const n of ["source", ...expected]) {
+      const step = done[n];
+      if (!step) {
+        say(`FAIL  ${n} (did not run)`);
+        failed.push(n);
+        continue;
+      }
+      let status = step.rc === 0 ? "PASS" : "FAIL";
+      let extra = "";
+      if (testStep(n)) {
+        const logFile = path.join(run, `${n}.log`);
+        const t = testTotals(fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "", cfg.testTotals);
+        for (const k of ["passed", "failed", "skipped"]) totals[k] += t[k];
+        extra = `, tests: ${t.passed} passed, ${t.failed} failed, ${t.skipped} skipped`;
+        if (!t.lines) {
+          status = "FAIL";
+          extra = ", no test totals in the log";
+        }
+      }
+      if (status === "FAIL") failed.push(n);
+      say(`${status}  ${n} (${step.seconds}s${extra})`);
+    }
+    for (const n of notes) say(`note: ${n}`);
+    const result = failed.length || notes.length ? "FAIL" : "PASS";
+    const seconds = Math.round((Date.now() - start) / 1000);
+    say(`tests in total: ${totals.passed} passed, ${totals.failed} failed, ${totals.skipped} skipped`);
+    say(`${result} after ${seconds}s`);
+    row(result, seconds, totals, failed);
+    return result === "PASS";
+  }
+  return { testRef, say, historyFile };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------------------------------
+function findRepo(a) {
+  if (a.repo) return path.resolve(a.repo);
+  const top = git(HERE, ["rev-parse", "--show-toplevel"]) || git(process.cwd(), ["rev-parse", "--show-toplevel"]);
+  if (!top) throw new Error("not inside a git checkout: pass --repo <path>");
+  return path.resolve(top.trim());
+}
+function hostConfig(repo) {
+  const p = path.join(repo, CONFIG_REL);
+  if (!fs.existsSync(p)) throw new Error(`${CONFIG_REL} not found in ${repo} (copy it from the scaffold's assets/local-ci/local-ci.json.template)`);
+  return loadConfig(fs.readFileSync(p, "utf8"), CONFIG_REL);
+}
+
+async function cmdRun(a, repo, host) {
+  const mode = a.mode || host.defaultMode;
+  fs.mkdirSync(path.join(host.resultsDir, "work"), { recursive: true });
+  const lock = path.join(host.resultsDir, "lock");
+  if (!takeLock(lock)) {
+    console.log("Another local CI run is in progress; nothing was done.");
+    return 2;
+  }
+  const release = () => fs.rmSync(lock, { force: true });
+  process.on("exit", release);
+  for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => process.exit(1));
+  const r = makeRunner(repo, host, mode, a);
+  let ok = true;
+  try {
+    r.say(`Local CI is running (started ${isoLocal()}). No PASS below means it has not passed.`);
+    const queue = path.join(host.resultsDir, "queue.txt");
+    const queued = a.nightly && !a.ref && fs.existsSync(queue) ? fs.readFileSync(queue, "utf8").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#")) : [];
+    if (queued.length) {
+      const until = Date.now() + host.timeLimitMinutes * 60000;
+      for (const item of queued) {
+        if (Date.now() >= until) {
+          r.say(`FAIL: time limit reached, '${item}' stays in the queue`);
+          ok = false;
+          break;
+        }
+        if (await r.testRef(item)) {
+          // Read the file again, so lines added during the run are kept; remove the first matching line only.
+          let removed = false;
+          const keep = fs.readFileSync(queue, "utf8").split(/\r?\n/).filter((l) => (!removed && l.trim() === item ? !(removed = true) : true));
+          fs.writeFileSync(queue, keep.join("\n"));
+        } else ok = false;
+      }
+    } else {
+      ok = await r.testRef(a.ref || "HEAD");
+    }
+  } catch (e) {
+    r.say(`FAIL: ${e.message}`);
+    ok = false;
+  } finally {
+    release();
+  }
+  return ok ? 0 : 1;
+}
+
+function cmdVerify(a, repo, host) {
+  const mode = a.mode || host.defaultMode;
+  const ref = a.ref || "HEAD";
+  const tree = resolveId(repo, `${ref}^{tree}`);
+  if (!tree) {
+    console.error(`local CI: '${ref}' is not a commit or tree`);
+    return 1;
+  }
+  const hit = passedBefore(readHistory(path.join(host.resultsDir, "history.csv")), host, tree, mode);
+  if (hit) {
+    console.log(`local CI: ${ref} (tree ${tree.slice(0, 8)}) passed ${hit.mode} on ${hit.time}`);
+    return 0;
+  }
+  console.error(`local CI: ${ref} (tree ${tree.slice(0, 8)}) has not passed ${mode}. Run: node ${CONFIG_REL.replace("local-ci.json", "local-ci.mjs")} --mode ${mode} --ref ${ref}`);
+  return 1;
+}
+
+function cmdStatus(host) {
+  const latest = path.join(host.resultsDir, "latest.txt");
+  console.log(fs.existsSync(latest) ? fs.readFileSync(latest, "utf8").trimEnd() : "No local CI run yet.");
+  const rows = readHistory(path.join(host.resultsDir, "history.csv")).slice(-5);
+  if (rows.length) {
+    console.log("\nrecent runs:");
+    for (const r of rows) console.log(`  ${r.time}  ${r.result.padEnd(4)}  ${r.mode.padEnd(6)} ${r.tree.slice(0, 8)}  ${r.seconds}s  ${r.passed} passed, ${r.failed} failed${r.failed_steps ? `  (${r.failed_steps})` : ""}`);
+  }
+  console.log(`\nresults: ${host.resultsDir}`);
+  return 0;
+}
+
+// A nightly run. Windows: a Task Scheduler task that runs only while the user is logged on, may wake the PC, does not
+// start on battery, skips a missed night, and stops after 4 hours (the time limit is set 10 minutes under that). Other
+// systems: the crontab line to add, printed rather than written, because a crontab is the user's own file.
+function cmdSchedule(a, repo, host) {
+  const mode = a.mode || host.schedule.mode || (host.modes.full ? "full" : host.defaultMode);
+  const time = a.time || host.schedule.time || "01:00";
+  if (!/^\d{1,2}:\d{2}$/.test(time)) throw new Error(`--time must look like 01:00, not "${time}"`);
+  if (!expandMode(host, mode)) throw new Error(`no mode "${mode}" in ${CONFIG_REL}`);
+  const runner = path.join(repo, ".agent-team", "local-ci", "local-ci.mjs");
+  const task = `${host.name} local CI`;
+  if (process.platform === "win32") {
+    const sq = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    const arg = `"${runner}" --nightly --mode ${mode} --repo "${repo}"`;
+    const ps = a.remove
+      ? `Unregister-ScheduledTask -TaskName ${sq(task)} -Confirm:$false`
+      : [
+          `$a = New-ScheduledTaskAction -Execute ${sq(process.execPath)} -Argument ${sq(arg)} -WorkingDirectory ${sq(repo)}`,
+          `$t = New-ScheduledTaskTrigger -Daily -At ${sq(time)}`,
+          `$s = New-ScheduledTaskSettingsSet -WakeToRun -DisallowStartIfOnBatteries -StopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 4) -MultipleInstances IgnoreNew`,
+          `$p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive`,
+          `Register-ScheduledTask -TaskName ${sq(task)} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null`,
+        ].join("; ");
+    if (a.dryRun) {
+      console.log(ps);
+      return 0;
+    }
+    const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8" });
+    if (r.status !== 0) {
+      console.error(`could not ${a.remove ? "remove" : "add"} the task "${task}":\n${(r.stderr || r.stdout || "").trim()}`);
+      return 1;
+    }
+    console.log(a.remove ? `Removed the task "${task}".` : `Added the task "${task}": daily at ${time}, mode ${mode}. Queue refs in ${path.join(host.resultsDir, "queue.txt")}.`);
+    return 0;
+  }
+  const [h, m] = time.split(":").map(Number);
+  const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+  const line = `${m} ${h} * * * cd ${q(repo)} && ${q(process.execPath)} ${q(runner)} --nightly --mode ${mode} --repo ${q(repo)} >/dev/null 2>&1`;
+  console.log(a.remove ? `Remove this line with \`crontab -e\`:\n${line}` : `Add this line with \`crontab -e\` (a crontab is yours, so it is not edited for you):\n${line}`);
+  return 0;
+}
+
+async function main() {
+  let a;
+  try {
+    a = parseArgs(process.argv.slice(2));
+    const repo = findRepo(a);
+    const host = hostConfig(repo);
+    if (a.cmd === "verify") return cmdVerify(a, repo, host);
+    if (a.cmd === "status") return cmdStatus(host);
+    if (a.cmd === "schedule") return cmdSchedule(a, repo, host);
+    return await cmdRun(a, repo, host);
+  } catch (e) {
+    console.error(`local CI: ${e.message}`);
+    return 1;
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().then((code) => process.exit(code));
+}
+export { parseArgs, loadConfig, expandMode, testTotals, readHistory, coveringModes };

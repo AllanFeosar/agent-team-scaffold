@@ -701,7 +701,9 @@ process.on("exit", () => { for (const c of activeChildren) killTree(c); });
 // drift, and injected "edit the config" instructions; real prevention is OS permissions, CODEOWNERS,
 // and deny rules.
 const PROTECTED_FILES = [".agent-team/roster.json", ".agent-team/providers.json", ".agent-team/council.json", ".agent-team/allowlist.json", ".agent-team/orchestrator.mjs", "AGENTS.md", "CLAUDE.md"];
-const PROTECTED_DIRS = [".claude/hooks", ".claude/agents"];
+// .agent-team/local-ci/ holds the local CI steps (ci-run.sh) and what each mode must produce (local-ci.json): an agent
+// that could edit them could make "local CI passed" mean nothing, exactly like a gate config.
+const PROTECTED_DIRS = [".claude/hooks", ".claude/agents", ".agent-team/local-ci"];
 
 function walkFiles(dir, base) {
   const out = [];
@@ -1284,8 +1286,77 @@ function lintProject() {
   }
   if (roster.featureList && !fs.existsSync(path.join(ROOT, roster.featureList))) add("error", `featureList "${roster.featureList}" does not exist`);
   for (const w of hookWiring(roster)) add(w.level, w.msg);
+  for (const w of localCiLint()) add(w.level, w.msg);
   return findings;
 }
+
+// =====================================================================================================
+// Local CI (.agent-team/local-ci/, assets/local-ci/): the project's CI steps run on this machine in containers, against
+// a committed tree. The runner keeps its own results outside the checkout; the orchestrator only checks the setup and
+// reads the last result for `status`.
+// =====================================================================================================
+const LOCAL_CI_DIR = ".agent-team/local-ci";
+function localCiConfig() {
+  const p = path.join(ROOT, LOCAL_CI_DIR, "local-ci.json");
+  if (!fs.existsSync(p)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch (e) {
+    return { _error: e.message };
+  }
+}
+function localCiResultsDir(c) {
+  const d = c.resultsDir && !/^</.test(c.resultsDir) ? c.resultsDir : path.join("~", ".agent-team", "local-ci", String(c.name || ""));
+  return path.resolve(d.startsWith("~") ? path.join(os.homedir(), d.slice(1)) : d);
+}
+function localCiLint() {
+  const c = localCiConfig();
+  if (!c) return [];
+  const out = [];
+  const at = (f) => `${LOCAL_CI_DIR}/${f}`;
+  if (c._error) return [{ level: "error", msg: `${at("local-ci.json")} is not valid JSON (${c._error})` }];
+  const placeholder = (v) => typeof v === "string" && /<[a-z][^<>\n]*>/i.test(v);
+  if (!/^[a-z0-9][a-z0-9_.-]{0,40}$/.test(String(c.name || ""))) out.push({ level: "error", msg: `${at("local-ci.json")}: "name" must be a short lowercase id (it prefixes every container and volume)` });
+  for (const k of ["image", "servicesImage"]) {
+    if (placeholder(c[k]) || (k === "image" && !c[k])) out.push({ level: "error", msg: `${at("local-ci.json")}: "${k}" is missing or still a placeholder` });
+    else if (c[k] && !/@sha256:[0-9a-f]{6,}/.test(c[k])) out.push({ level: "warn", msg: `${at("local-ci.json")}: "${k}" (${c[k]}) is not pinned by digest, so a run next month can use a different image than the hosted CI` });
+  }
+  const modes = c.modes && typeof c.modes === "object" ? c.modes : {};
+  if (!Object.keys(modes).length) out.push({ level: "error", msg: `${at("local-ci.json")}: "modes" names no mode` });
+  if (Object.values(modes).some((l) => Array.isArray(l) && l.includes("services")) && !c.servicesImage) out.push({ level: "error", msg: `${at("local-ci.json")}: a mode has a "services" step but there is no "servicesImage"` });
+  for (const f of ["local-ci.mjs", "ci-run.sh"]) if (!fs.existsSync(path.join(ROOT, LOCAL_CI_DIR, f))) out.push({ level: "error", msg: `${at(f)} is missing (copy it from the scaffold's assets/local-ci/)` });
+  for (const f of ["ci-run.sh", "ci-services.sh"]) {
+    const p = path.join(ROOT, LOCAL_CI_DIR, f);
+    if (!fs.existsSync(p)) continue;
+    const lines = fs.readFileSync(p, "utf8").split(/\r?\n/).filter((l) => !/^\s*#/.test(l) && /<[a-z][^<>\n]*>/i.test(l));
+    if (lines.length) out.push({ level: "error", msg: `${at(f)} still has ${lines.length} placeholder line(s), e.g. "${lines[0].trim().slice(0, 80)}": fill them from the project's CI workflow` });
+  }
+  const hook = [".githooks/pre-push", ".git/hooks/pre-push"].map((f) => path.join(ROOT, f)).find((f) => fs.existsSync(f) && fs.readFileSync(f, "utf8").includes("local-ci.mjs"));
+  if (!hook) out.push({ level: "info", msg: `local CI is set up but no pre-push hook runs \`local-ci.mjs verify\`: a push is not held back until its tree passed (assets/local-ci/githooks-pre-push.template)` });
+  return out;
+}
+// The last local CI result, for `status`: one line, or null when local CI is not set up or has never run.
+function localCiLastResult() {
+  const c = localCiConfig();
+  if (!c || c._error || !c.name) return null;
+  const hist = path.join(localCiResultsDir(c), "history.csv");
+  if (!fs.existsSync(hist)) return "local CI: set up, never run";
+  const lines = fs.readFileSync(hist, "utf8").trim().split(/\r?\n/);
+  if (lines.length < 2) return "local CI: set up, never run";
+  const cell = (l) => l.split(",").map((x) => x.replace(/^"|"$/g, ""));
+  const head = cell(lines[0]);
+  const row = Object.fromEntries(cell(lines[lines.length - 1]).map((v, i) => [head[i], v]));
+  const headTree = (spawnSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: ROOT, encoding: "utf8" }).stdout || "").trim();
+  const passedHead = readLinesSafe(hist).some((l) => l.includes(`"${headTree}"`) && l.includes(`"PASS"`));
+  return `local CI: last run ${row.result} (${row.mode}, tree ${String(row.tree).slice(0, 8)}, ${row.time}${row.failed_steps ? `, failed: ${row.failed_steps}` : ""}); HEAD's tree ${passedHead ? "has passed" : "has NOT passed"}`;
+}
+const readLinesSafe = (f) => {
+  try {
+    return fs.readFileSync(f, "utf8").split(/\r?\n/);
+  } catch {
+    return [];
+  }
+};
 
 // Are the live-session guards actually wired? Every hard rule here runs as a Claude Code hook, and a hook that is not
 // in .claude/settings.json does not run: delete one matcher and that guard is silently off, while lint, the seal and
@@ -1512,6 +1583,11 @@ function auditProject() {
     add(f.level === "error" ? 3 : 1, isSkill ? "skills" : "setup", m ? `.claude/agents/${m[1]}.md` : /roster/i.test(f.msg) ? ".agent-team/roster.json" : "(lint)", dash > 0 ? f.msg.slice(0, dash) : f.msg, dash > 0 ? f.msg.slice(dash + 3) : "see `orchestrator.mjs lint`");
   }
 
+  // A hosted CI workflow with no local twin: every failure is found after a push, and every fix is another push.
+  const wf = path.join(ROOT, ".github", "workflows");
+  if (!localCiConfig() && fs.existsSync(wf) && fs.readdirSync(wf).some((x) => /\.ya?ml$/.test(x))) {
+    add(1, "setup", ".github/workflows/", "CI runs only on the hosted service: a failure shows up after the push, and each fix costs another push and another hosted run", "set up local CI from the scaffold's assets/local-ci/ (ci-run.sh mirrors the workflow's job) and the pre-push hook that requires a pass");
+  }
   findings.sort((x, y) => y.sev - x.sev || AUDIT_AREAS.indexOf(x.area) - AUDIT_AREAS.indexOf(y.area));
   return { findings, risky };
 }
@@ -1849,6 +1925,8 @@ function printStatus() {
     console.log(`  [${mark}] ${i.agent ? `(${i.agent}) ` : ""}${i.text}`);
   }
   console.log(`agents: ${roster.agents.map((a) => `${a.name}(${a.provider})`).join(", ")}`);
+  const ci = localCiLastResult();
+  if (ci) console.log(ci);
 }
 
 // --- `ask` / adviseOnce — one text-only answer from one provider, for the llm-council skill and for

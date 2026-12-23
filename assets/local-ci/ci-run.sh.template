@@ -1,0 +1,45 @@
+#!/bin/bash
+# Runs inside the steps container with the tested commit in /src (the working directory). Mirrors the CI workflow's
+# job: same steps, same order, same environment. local-ci.mjs calls it as `bash /ci/ci-run.sh MODE`.
+#
+# Every step goes through `step <name> <dir> <command...>`: its output goes to /out/<name>.log and one line
+# (name, exit code, seconds) to /out/steps.tsv, which is how the runner knows what ran. Step names must match the
+# modes in local-ci.json; a step a mode lists that never ran is reported as failed.
+#
+# Fill the <...> parts from the project's CI workflow, then delete the examples you do not use.
+set -u
+mode="${1:?usage: ci-run.sh MODE}"
+
+export CI=true DEBIAN_FRONTEND=noninteractive
+# The workflow's env, with the same names and its dev-only placeholder values. Never a real secret: this file is
+# committed. Services started by ci-services.sh are on localhost.
+# export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/app_test
+# export REDIS_URL=redis://127.0.0.1:6379
+
+cd /src || exit 9
+step() { # name, dir, command...
+  local n="$1" d="$2" s=$SECONDS
+  shift 2
+  (cd "$d" && "$@") >"/out/$n.log" 2>&1
+  local rc=$?
+  printf '%s\t%s\t%s\n' "$n" "$rc" "$((SECONDS - s))" >>/out/steps.tsv
+  echo "$n exit $rc"
+  return $rc
+}
+
+# Nothing else can run without the dependencies; the steps that never ran are reported as failed.
+step install . <install command, e.g. npm ci | pip install -r requirements.txt> || exit 1
+step lint . <lint command, e.g. npm run lint | ruff check .>
+step typecheck . <typecheck command, e.g. npm run typecheck | mypy .>
+step unit . <unit test command, e.g. npm test | pytest tests/unit -q>
+[ "$mode" = full ] || exit 0
+
+# Full mode: the services from ci-services.sh are up (on localhost) when this part runs.
+step migrate . <migration command against the test database>
+step integration . <integration test command>
+step build . <build command>
+
+# Two independent steps can run side by side: end each with & and `wait` after them.
+#   step integration-a . <command> &
+#   step integration-b . <command> &
+#   wait

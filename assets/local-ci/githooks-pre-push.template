@@ -1,0 +1,17 @@
+#!/usr/bin/env sh
+# git pre-push hook: refuses to push a commit whose tree has not passed local CI (local-ci.mjs verify), so the hosted
+# CI only ever sees work that already passed here. It runs nothing itself: a push is refused in a second, and the
+# message says which command to run. The check is on the TREE, so an amend or rebase that changes no file still passes.
+# Install once per clone: git config core.hooksPath .githooks (the same folder as the pre-commit security gate).
+# git for Windows runs hooks through its bundled sh, so this file works there too.
+# A person who must push anyway uses `git push --no-verify`; an agent must not (AGENTS.md, never do).
+root="$(git rev-parse --show-toplevel)"
+runner="$root/.agent-team/local-ci/local-ci.mjs"
+[ -f "$runner" ] || exit 0
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$local_sha" in "$zero" | 00000000*) continue ;; esac # a branch delete pushes no tree
+  node "$runner" verify "$local_sha" || status=1
+done
+exit $status
