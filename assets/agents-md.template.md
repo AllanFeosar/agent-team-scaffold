@@ -323,7 +323,12 @@ entries in one layer show where the job is genuinely hard.
   session ran 10 days and reached 880k tokens of context). At a clean point (after a commit, with `STATUS.md` and the
   handoff files current) end the session and start a fresh one once its context passes ~300k
   (`orchestratorContextLimit`; `usage` reports it). Ask specialists for a short reply that points at their handoff
-  file, not a copy of it; read the file only when you act on it.
+  file, not a copy of it; read the file only when you act on it. The `UserPromptSubmit` hook says so in the session
+  when the context passes that point.
+- **Do not watch a running specialist.** Wait for its completion notice; never pull its transcript or output file to
+  check progress: each pull copies tens of thousands of tokens into this session for good, and every later turn re-reads
+  them. Dispatch two to four specialists per wave; wanting five or more usually means related tasks should be merged
+  into one brief, because work that needs the same understanding is cheaper in one agent than rebuilt in several.
 - **Never poll a background job.** Run a long job in the foreground with a long timeout (split a suite that needs over
   10 minutes into chunks), or wait once with a single blocking command, and read the result. Every poll is a full turn
   that re-reads the whole conversation: one run spent 348 of its 468 shell calls re-checking one job's output (24% of a

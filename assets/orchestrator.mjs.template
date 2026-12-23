@@ -499,6 +499,11 @@ async function checkQuota(providerName) {
 // an agent override it per `roster.json`'s optional `"shell"` field
 // ("cmd" or "bash") when its own tooling needs the other one — see
 // roster.json.template.
+// The last `max` characters of a command's output, colour codes stripped, for an event log line.
+function outputTail(text, max = 1500) {
+  const clean = String(text || "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "").trimEnd();
+  return clean.length > max ? "…" + clean.slice(-max) : clean;
+}
 function runSelfVerification(command, cwd, shellOverride) {
   const preferCmd = shellOverride === "cmd";
   const preferBash = shellOverride === "bash" || (!shellOverride && process.platform === "win32");
@@ -540,11 +545,18 @@ function runSecurityGate(cwd, base, head, roster) {
 // tier, or the queue item's [tier:x] tag, is where it starts. Set
 // "escalateOnFail": false on a roster agent to keep every attempt on one tier.
 const TIER_LADDER = ["light", "default", "high"];
-function tierForAttempt(startTier, attempt, escalate) {
+// The model a provider runs for a tier; undefined means the CLI's own default.
+const tierModel = (p, t) => (p && p.tiers && t ? p.tiers[t] : undefined);
+// A step up the ladder that lands on the SAME model is not an escalation: with no "tiers" in providers.json (or two
+// tiers mapped to one model) "default -> high" re-ran the identical model while the log said it had escalated.
+// Measured: a headless worker's three attempts were logged default, high, high and all ran one model. When the provider
+// is known, such a step keeps the starting tier, so the log tells the truth and tier tuning is not misled.
+function tierForAttempt(startTier, attempt, escalate, p) {
   if (!startTier) return undefined;
   const i = TIER_LADDER.indexOf(startTier);
   if (i < 0 || escalate === false) return startTier;
-  return TIER_LADDER[Math.min(i + attempt - 1, TIER_LADDER.length - 1)];
+  const t = TIER_LADDER[Math.min(i + attempt - 1, TIER_LADDER.length - 1)];
+  return p && tierModel(p, t) === tierModel(p, startTier) ? startTier : t;
 }
 
 // With an effortFlag on the provider the ladder gets a second axis. A failed check retries one step up, MORE EFFORT FIRST on
@@ -553,7 +565,7 @@ function tierForAttempt(startTier, attempt, escalate) {
 // had everything and was still wrong, use a bigger model. A cheap tier gets ONE extra effort step, not five attempts: failed
 // cheap runs cost several times a successful one. "escalateEffortFirst": false on the roster restores tier-only steps.
 function stepForAttempt(startTier, startEffort, attempt, escalate, p, effortFirst = true) {
-  const tier = tierForAttempt(startTier, attempt, escalate);
+  const tier = tierForAttempt(startTier, attempt, escalate, p);
   if (!p || !p.effortFlag) return { tier, effort: undefined };
   const te = p.tierEfforts || {};
   const tierEffort = (t) => (EFFORT_LADDER.includes(te[t]) ? te[t] : startEffort || "medium");
@@ -562,7 +574,7 @@ function stepForAttempt(startTier, startEffort, attempt, escalate, p, effortFirs
   const steps = [{ tier: startTier, effort: first }];
   const e0 = EFFORT_LADDER.indexOf(first);
   if (effortFirst && e0 >= 0 && e0 < EFFORT_LADDER.length - 1) steps.push({ tier: startTier, effort: EFFORT_LADDER[e0 + 1] });
-  for (let j = TIER_LADDER.indexOf(startTier) + 1; startTier && j > 0 && j < TIER_LADDER.length; j++) steps.push({ tier: TIER_LADDER[j], effort: tierEffort(TIER_LADDER[j]) });
+  for (let j = TIER_LADDER.indexOf(startTier) + 1; startTier && j > 0 && j < TIER_LADDER.length; j++) if (tierModel(p, TIER_LADDER[j]) !== tierModel(p, startTier)) steps.push({ tier: TIER_LADDER[j], effort: tierEffort(TIER_LADDER[j]) });
   return steps[Math.min(attempt - 1, steps.length - 1)];
 }
 
@@ -607,7 +619,33 @@ function globToRegex(glob) {
 // Files the orchestrator itself writes into the project. They are not agent output: never counted as an
 // ownership violation and never committed (a shared-workspace dispatch runs in the repo root, where
 // they exist untracked unless .gitignore happens to list them).
-const RUNTIME_PATHS = [".agent-team/events.jsonl", ".agent-team/stamps.json", ".agent-team/STOP", ".agent-team/integrity.json", ".agent-team/worktrees/**", ".agent-team/evals/results-*.json"];
+// .agent-team/scratch/ is every agent's place for throwaway scripts and notes: measured in two projects, most blocked
+// writes were an agent's one-off helper (`tmp_check.mjs`, `probe.tmp.py`) dropped into another agent's tree.
+// The folder ignores itself (ensureScratchDir writes a `*` .gitignore into it), so nothing there is ever committed.
+const SCRATCH_REL = ".agent-team/scratch";
+const RUNTIME_PATHS = [".agent-team/events.jsonl", ".agent-team/stamps.json", ".agent-team/STOP", ".agent-team/integrity.json", ".agent-team/worktrees/**", ".agent-team/evals/results-*.json", `${SCRATCH_REL}/**`];
+// Files a TOOL writes as a side effect of running tests or builds, not files an agent chose to change: a test run
+// leaves `__pycache__/*.pyc` and `.coverage`, a dev server `.next/`, Playwright `test-results/`. Measured: a headless
+// worker's first attempt was rejected as "outside ownership" for two .pyc files its own pytest run created, and most of
+// the remaining blocked writes in two projects were files like these. They are never an ownership violation and never
+// committed. roster "generatedPaths" adds a project's own (globs); keep build output a project commits OUT of it.
+const GENERATED_PATHS = [
+  "**/node_modules/**", "**/__pycache__/**", "**/*.pyc", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**",
+  "**/.coverage", "**/.coverage.*", "**/htmlcov/**", "**/.next/**", "**/.turbo/**", "**/test-results/**",
+  "**/playwright-report/**", "**/*.tsbuildinfo", "**/.DS_Store",
+];
+// Paths no agent owns and every agent may write: the orchestrator's runtime files, the scratch folder, tool output.
+const freePaths = (roster) => [...RUNTIME_PATHS, ...GENERATED_PATHS, ...((roster && Array.isArray(roster.generatedPaths) && roster.generatedPaths) || [])];
+function ensureScratchDir(root) {
+  try {
+    const dir = path.join(root, SCRATCH_REL);
+    fs.mkdirSync(dir, { recursive: true });
+    const gi = path.join(dir, ".gitignore");
+    if (!fs.existsSync(gi)) fs.writeFileSync(gi, "*\n");
+  } catch {
+    /* best effort: a read-only tree just has no scratch folder */
+  }
+}
 const STOP_PATH = path.join(TEAM_DIR, "STOP");
 const EVENTS_PATH = path.join(TEAM_DIR, "events.jsonl");
 const INTEGRITY_PATH = path.join(TEAM_DIR, "integrity.json");
@@ -902,7 +940,7 @@ function checkOwnership(cwd, baseSha, agent, roster) {
   const problems = [];
   if (changed.some((f) => ledgerForbidden(agent, roster, f))) problems.push(LEDGER_MSG(roster));
   if (guarded) {
-    const allowed = [...agent.ownership, ...(roster.sharedPaths || []), ".claude/contracts/**", ...RUNTIME_PATHS].map(globToRegex);
+    const allowed = [...agent.ownership, ...(roster.sharedPaths || []), ".claude/contracts/**", ...freePaths(roster)].map(globToRegex);
     const outside = changed.filter((f) => !allowed.some((re) => re.test(f)));
     if (outside.length) problems.push(`changed ${outside.length} file(s) outside this agent's ownership: ${outside.slice(0, 15).join(", ")}${outside.length > 15 ? ", …" : ""}. Revert them; if the task genuinely needs another agent's files, stop and report NEEDS <agent-name>: <what's needed>`);
   }
@@ -1063,7 +1101,7 @@ function ownershipFit(roster) {
   if (!tracked.length) return out;
   const agents = (roster.agents || []).filter((a) => !a.dormant && a.ownershipGuard !== false && (a.ownership || []).length && !(a.ownership || []).some((o) => PLACEHOLDER_RE.test(o)));
   const owners = agents.map((a) => ({ name: a.name, res: a.ownership.map((g) => [g, globToRegex(g)]) }));
-  const shared = [...(roster.sharedPaths || []), ".claude/contracts/**", ...RUNTIME_PATHS].map(globToRegex);
+  const shared = [...(roster.sharedPaths || []), ".claude/contracts/**", ...freePaths(roster)].map(globToRegex);
   const sample = (xs, n = 5) => xs.slice(0, n).join(", ") + (xs.length > n ? `, … (${xs.length} in all)` : "");
   for (const o of owners) {
     const dead = o.res.filter(([, re]) => !tracked.some((f) => re.test(f))).map(([g]) => g);
@@ -1311,6 +1349,7 @@ function hookWiring(roster) {
   if (!orch("PreToolUse", "Agent").length && !orch("PreToolUse", "Task").length) {
     out.push({ level: roster.modelPolicy === "enforce" ? "error" : "warn", file: settingsFile, msg: "no PreToolUse hook for Agent runs orchestrator.mjs: dispatches are not logged and modelPolicy cannot refuse an unexplained model upgrade", fix: fix("PreToolUse Agent|Task") });
   }
+  if (!orch("UserPromptSubmit").length && Number(roster.orchestratorContextLimit) !== 0) out.push({ level: "warn", file: settingsFile, msg: "no UserPromptSubmit hook runs orchestrator.mjs: nobody is told when the orchestrating session grows past orchestratorContextLimit, and that session was 44-46% of the whole cost where measured", fix: fix("UserPromptSubmit") });
   if (!orch("SubagentStart").length) out.push({ level: "warn", file: settingsFile, msg: "no SubagentStart hook runs orchestrator.mjs: agents never get their playbook digest, example or working-economy note", fix: fix("SubagentStart") });
   const hookDir = path.join(ROOT, ".claude", "hooks");
   const gate = ["subagent-gate.ps1", "subagent-gate.sh"].find((f) => fs.existsSync(path.join(hookDir, f)));
@@ -1355,7 +1394,16 @@ function riskTable(text) {
   }
   return rows;
 }
-function enforcement(row, roster) {
+// A script under .claude/hooks/ that the row names, that exists, and that settings.json actually runs. A project can
+// guard an action with its own hook (say, a stricter shell-write check) instead of the orchestrator's policy; the audit
+// called that row "logs only" because the policy it ALSO named was on warn. Measured: a high-severity false alarm.
+function wiredProjectHooks(by, hooks) {
+  const named = [...new Set(by.match(/\.claude\/hooks\/[\w.-]+/g) || [])];
+  if (!named.length || !hooks) return [];
+  const texts = Object.values(hooks).flat().flatMap((e) => (e.hooks || []).map((h) => [h.command || "", ...(h.args || [])].join(" ").replace(/\\/g, "/")));
+  return named.filter((n) => fs.existsSync(path.join(ROOT, n)) && texts.some((t) => t.includes(n)));
+}
+function enforcement(row, roster, hooks = null) {
   if (/^<.*>$/.test(row.action) || /^<.*>$/.test(row.enforcedBy)) return { status: "placeholder" };
   const by = row.enforcedBy.replace(/`/g, "");
   if (!by || /^(—|-|–|n\/a)$/i.test(by) || /^none\b/i.test(by)) {
@@ -1363,7 +1411,11 @@ function enforcement(row, roster) {
   }
   // A named policy that only logs does not stop anything: the row says "enforced", the roster says "warn".
   const weak = Object.keys(POLICY_DEFAULTS).filter((k) => by.includes(k)).filter((k) => (["off", "warn", "enforce"].includes(roster[k]) ? roster[k] : POLICY_DEFAULTS[k]) !== "enforce");
-  if (weak.length) return { status: "logs only", weak };
+  if (weak.length) {
+    const own = wiredProjectHooks(by, hooks);
+    if (own.length) return { status: "hook", note: `${own.join(", ")} (a project hook wired in settings) enforces it; ${weak.join(", ")} only logs` };
+    return { status: "logs only", weak };
+  }
   return { status: "hook" };
 }
 function auditProject() {
@@ -1394,11 +1446,12 @@ function auditProject() {
   const risky = [];
   if (agentsText) {
     const rows = riskTable(agentsText);
+    const hookSettings = readHookSettings();
     if (!rows) add(2, "guardrails", "AGENTS.md", "no always / ask first / never table: nothing says which actions are autopilot, which need a person, and which are forbidden, or what enforces each", "copy the `### Always do, ask first, never do` section from the scaffold's agents-md.template.md and fill in this project's risky actions");
     else {
       for (const r of rows) {
         if (!/^(ask first|never)$/.test(r.bucket)) continue;
-        const e = enforcement(r, roster);
+        const e = enforcement(r, roster, hookSettings);
         risky.push({ ...r, ...e });
         const where = `AGENTS.md:${r.line}`;
         if (e.status === "placeholder") add(2, "guardrails", where, `the risky-actions table still has a template row (${r.action.slice(0, 60)})`, "replace it with one of this project's risky actions and the hook that enforces it, or delete it");
@@ -1479,10 +1532,11 @@ function printAudit(rep, all) {
 // worktree whose worker left its edits uncommitted merges as "Already up to date" and the work is
 // discarded when the worktree is removed. In the shared workspace the orchestrator only commits if
 // the tree was clean when the dispatch began, so it never sweeps up someone else's uncommitted work.
-function commitWork(cwd, agent, taskText, { skipHooks = false } = {}) {
+function commitWork(cwd, agent, taskText, { skipHooks = false, roster = null } = {}) {
   const git = (...a) => spawnSync("git", a, { cwd, encoding: "utf8" });
-  // Never sweep the orchestrator's own runtime files into a commit, whether or not .gitignore lists them.
-  const exclude = RUNTIME_PATHS.map((g) => `:(exclude,glob)${g}`);
+  // Never sweep the orchestrator's own runtime files, the scratch folder or tool output (.pyc, .coverage, test-results)
+  // into a commit, whether or not .gitignore lists them.
+  const exclude = freePaths(roster).map((g) => `:(exclude,glob)${g}`);
   if (git("add", "-A", "--", ".", ...exclude).status !== 0) return { ok: false, output: "git add failed" };
   if (git("diff", "--cached", "--quiet").status === 0) return { ok: true, committed: false };
   const subject = `team(${agent.name}): ${taskText.split(/\r?\n/)[0].slice(0, 72)}`;
@@ -1569,6 +1623,7 @@ async function dispatchOnce(agent, taskText, providers, roster, { worktree, tier
   }
 
   const startedClean = !branch && isTreeClean().clean;
+  ensureScratchDir(cwd);
   const baseSha = gitHead(cwd);
   logEvent("dispatch_start", { agent: agent.name, provider: agent.provider, worktree: Boolean(branch), baseSha });
 
@@ -1594,7 +1649,7 @@ async function dispatchOnce(agent, taskText, providers, roster, { worktree, tier
     stepsTried.push(step);
     const started = Date.now();
     const result = await invokeProvider(agent.provider, providers, prompt, cwd, { args: dispatchArgs(agent, providers, roster, attemptTier, step.effort), watchStop: true });
-    logEvent("attempt", { agent: agent.name, provider: agent.provider, attempt, tier: attemptTier || "cli-default", effort: step.effort || null, ok: result.ok, ms: Date.now() - started, bytes: result.output.length, timedOut: Boolean(result.timedOut), stopped: Boolean(result.stopped) });
+    logEvent("attempt", { agent: agent.name, provider: agent.provider, attempt, tier: attemptTier || "cli-default", model: tierModel(providers[agent.provider], attemptTier) || "cli-default", effort: step.effort || null, ok: result.ok, ms: Date.now() - started, bytes: result.output.length, timedOut: Boolean(result.timedOut), stopped: Boolean(result.stopped) });
     if (result.stopped) return finish({ pass: false, deferred: true, blocked: "STOP file present — worker killed", cwd, branch });
     if (isUsageLimitHit(agent.provider, providers, result.output)) {
       logEvent("deferred", { agent: agent.name, provider: agent.provider, reason: "usage-limit" });
@@ -1627,7 +1682,10 @@ async function dispatchOnce(agent, taskText, providers, roster, { worktree, tier
     }
 
     const check = runSelfVerification(agent.selfVerification, cwd, agent.shell);
-    logEvent("self_verification", { agent: agent.name, attempt, pass: check.pass });
+    // A failed check keeps the END of its output in the event: that is where the failing assertion or the "command not
+    // found" sits. Without it a blocked dispatch said only "pass: false", and once its worktree was gone nobody could
+    // tell a real test failure from a missing tool or a stopped container.
+    logEvent("self_verification", { agent: agent.name, attempt, pass: check.pass, ...(check.pass ? {} : { tail: outputTail(check.output) }) });
     if (check.pass) {
       const ver = await runVerifier(agent, taskText, cwd, baseSha, providers, result.output);
       if (ver.verdict === "FAIL") {
@@ -1640,7 +1698,7 @@ async function dispatchOnce(agent, taskText, providers, roster, { worktree, tier
       // real branch only if the tree was clean when the dispatch began, and keeps the git hooks,
       // so the pre-commit gate stops a sensitive change before it lands.
       if (branch || startedClean) {
-        const c = commitWork(cwd, agent, taskText, { skipHooks: Boolean(branch) });
+        const c = commitWork(cwd, agent, taskText, { skipHooks: Boolean(branch), roster });
         if (!c.ok) return finish({ pass: false, blocked: `could not commit the worker's changes (a git hook, the security gate or an identity problem?):\n${trimOutput(c.output)}`, cwd, branch });
         if (c.committed) logEvent("committed", { agent: agent.name });
       }
@@ -1992,6 +2050,7 @@ function economyHint(roster, model) {
     "- Put independent reads, searches and checks in the SAME turn (several tool calls in one message), not one call per turn.",
     "- Read the slice you need (a line range, `grep -n`, `git diff --stat` before `git diff`), not whole files or whole logs.",
     "- Never poll a background job's output in a loop: every check is a turn that re-reads everything. Run the job in the foreground with a long timeout (split it if it needs over 10 minutes), or wait once with a single blocking command, then read the result.",
+    `- Throwaway scripts, probes and notes go in ${SCRATCH_REL}/ (never committed, open to every agent), not in the source tree: a helper file in another agent's folder is refused as an ownership violation.`,
     ...(Number.isFinite(budget) && budget > 0 ? [`- Aim to finish within about ${budget} turns. If the task is bigger, stop at a clean point and report what is left, so the next run starts with a small context.`] : []),
   ].join("\n");
 }
@@ -2137,7 +2196,7 @@ function handbackText(input) {
 function changedFilesSince(cwd, sha) {
   const r = spawnSync("git", ["diff", "--name-only", sha], { cwd, encoding: "utf8" });
   const tracked = r.status === 0 ? r.stdout.split(/\r?\n/).filter(Boolean) : [];
-  return [...new Set([...tracked, ...untrackedFiles(cwd)])].filter((f) => !RUNTIME_PATHS.some((g) => globToRegex(g).test(f)) && !GATE_STATE_RE.test(f));
+  return [...new Set([...tracked, ...untrackedFiles(cwd)])].filter((f) => !freePaths(null).some((g) => globToRegex(g).test(f)) && !GATE_STATE_RE.test(f));
 }
 // The brief a subagent run was dispatched with: the first user message that is not system-marked.
 function firstPrompt(file) {
@@ -2244,7 +2303,7 @@ function writeVerdicts(agent, roster, rel) {
     out.push({ event: "ownership_violation", policy: policyOf(roster, "ownershipPolicy", "enforce"), message: `${rel} may only be changed by the security agent (${roster.securityAgent}): the security gate trusts it, so an agent must not write its own approval. Report what needs auditing instead.` });
   }
   if (roster.ownershipGuard !== false && agent.ownershipGuard !== false && (agent.ownership || []).length) {
-    const allowed = [...agent.ownership, ...(roster.sharedPaths || []), ".claude/contracts/**", "node_modules/**", "**/node_modules/**", ...RUNTIME_PATHS].map(globToRegex);
+    const allowed = [...agent.ownership, ...(roster.sharedPaths || []), ".claude/contracts/**", ...freePaths(roster)].map(globToRegex);
     if (!allowed.some((re) => re.test(rel)) && !GATE_STATE_RE.test(rel)) {
       out.push({ event: "ownership_violation", policy: policyOf(roster, "ownershipPolicy", "enforce"), message: `${rel} is outside ${agent.name}'s ownership (${agent.ownership.slice(0, 6).join(", ")}${agent.ownership.length > 6 ? ", …" : ""}). Do not change it. If the task needs it, stop and report "NEEDS <agent-name>: <what's needed>" in your final message.` });
     }
@@ -2341,6 +2400,76 @@ async function readStdinText() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+// The orchestrating session's current context size: the last assistant turn's input + cache read + cache write, read
+// from the END of its transcript (only the tail is read, so a long session costs no more than a short one).
+function currentContext(file) {
+  try {
+    const st = fs.statSync(file);
+    const len = Math.min(st.size, 4 * 1024 * 1024);
+    const fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, st.size - len);
+    fs.closeSync(fd);
+    const lines = buf.toString("utf8").split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i].includes('"usage"')) continue;
+      let o;
+      try {
+        o = JSON.parse(lines[i]);
+      } catch {
+        continue; // the first line of the tail can be cut in half
+      }
+      const u = o && o.message && o.message.usage;
+      if (o.isSidechain || !u) continue;
+      return (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+    }
+  } catch {
+    /* no transcript: nothing to say */
+  }
+  return 0;
+}
+// UserPromptSubmit in the orchestrating session. `usage` measured that session at 44–46% of all cost in two projects,
+// peaking near 1M tokens of context, and the report's advice to start fresh was never acted on: nobody reads a report
+// mid-session. This says it where it is seen, once per 100k step past orchestratorContextLimit (default 300k):
+// a line for the person, and a note asking Claude to bring STATUS.md up to date so a fresh session can take over.
+// orchestratorContextLimit: 0 turns it off.
+function contextWarning(payload, roster) {
+  const limit = roster.orchestratorContextLimit === undefined ? 300000 : Number(roster.orchestratorContextLimit);
+  if (!limit || !payload.transcript_path) return null;
+  const ctx = currentContext(payload.transcript_path);
+  if (ctx < limit) return null;
+  const band = Math.floor((ctx - limit) / 100000);
+  const key = "ctx-" + String(payload.session_id || "session").replace(/[^\w-]/g, "");
+  const prev = readHookRec(key);
+  if (prev && prev.band >= band) return null;
+  writeHookRec(key, { band, at: Date.now() });
+  logEvent("context_warning", { context: ctx, limit });
+  const k = (n) => `${Math.round(n / 1000)}k`;
+  return {
+    systemMessage: `Orchestrating session context is ~${k(ctx)} tokens (limit ${k(limit)}): every turn re-reads all of it. At the next clean point (after a commit), update STATUS.md and start a fresh session.`,
+    hookSpecificOutput: {
+      hookEventName: "UserPromptSubmit",
+      additionalContext: `[agent-team] This session's context is ~${k(ctx)} tokens, past the ${k(limit)} point where a fresh session is cheaper. Finish the current step, make sure STATUS.md says what is done and what is next, then tell the user it is a good point to start a new session. Keep subagent reports short from here on.`,
+    },
+  };
+}
+
+// UserPromptSubmit, also: a protected file changed since the seal. Every subagent's gate then fails with "protected
+// files changed", and after three in a row its circuit breaker stops checking. Measured: 4-5 of every ~100 runs in two
+// projects went through unchecked this way, because the gate's "run seal" message reaches the subagent, not the person
+// who must run it. Said once per distinct set of changes, where the person sees it.
+function staleSealWarning(roster) {
+  const v = verifyIntegrity(ROOT, roster);
+  if (!v.sealed || !v.problems.length) return null;
+  const sig = crypto.createHash("sha256").update(v.problems.join("\n")).digest("hex").slice(0, 16);
+  const prev = readHookRec("seal-stale");
+  if (prev && prev.sig === sig) return null;
+  writeHookRec("seal-stale", { sig, at: Date.now() });
+  logEvent("seal_stale", { problems: v.problems.slice(0, 10) });
+  const list = v.problems.slice(0, 4).join("; ") + (v.problems.length > 4 ? `; and ${v.problems.length - 4} more` : "");
+  return `The seal is stale (${list}). Until a person reviews the diff and runs \`node .agent-team/orchestrator.mjs seal\` in a terminal, every subagent's gate fails on "protected files changed" and then stops checking.`;
+}
+
 async function runHook(event) {
   let payload = {};
   try {
@@ -2357,8 +2486,17 @@ async function runHook(event) {
     return 2;
   };
 
+  if (event === "UserPromptSubmit") {
+    const w = contextWarning(payload, roster) || {};
+    const seal = staleSealWarning(roster);
+    if (seal) w.systemMessage = [w.systemMessage, seal].filter(Boolean).join("\n");
+    if (w.systemMessage) process.stdout.write(JSON.stringify(w));
+    return 0;
+  }
+
   if (event === "SubagentStart") {
     if (!agent) return 0;
+    ensureScratchDir(ROOT);
     const head = gitHead(ROOT);
     const tamperBase = head && roster.testTamperGuard !== false && policyOf(roster, "tamperPolicy", "warn") !== "off" ? testChangeStats(ROOT, head, roster) : null;
     writeHookRec("run-" + (payload.agent_id || type), { agent: agent.name, head, at: Date.now(), tamperBase });

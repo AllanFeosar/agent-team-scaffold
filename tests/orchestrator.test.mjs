@@ -2115,3 +2115,137 @@ test("hook SubagentStop: an opt-in second model reviews a complex live build, se
   for (const f of ["a", "b", "c"]) fs.writeFileSync(path.join(off.dir, "src", f), "x");
   assert.equal(hook(off, "SubagentStop", { agent_type: "worker", agent_id: "h1", last_assistant_message: ok }).status, 0, "a headless-only verifier does not run in a live session");
 });
+
+// ---- 1.12.0: generated files, scratch folder, failed-check output, honest escalation, live session warnings ----
+test("ownership: tool output (.pyc, .coverage, test-results) and the scratch folder are never violations and never committed", () => {
+  const p = makeProject();
+  seal(p);
+  const task = ["DO:WRITE:src/out.txt=hello", "DO:WRITE:src/__pycache__/m.cpython-312.pyc=bytes", "DO:WRITE:.coverage=data", "DO:WRITE:web/test-results/r.json={}", "DO:WRITE:.agent-team/scratch/probe.mjs=1"].join("\n");
+  const r = run(p, ["spawn", "worker", task]);
+  assert.match(r.out, /worker done in 1 attempt/, r.out);
+  assert.ok(!has(p, "tamper"), "a test run's own output is not an ownership violation");
+  const committed = git(p.dir, "log", "--all", "--name-only", "--format=");
+  assert.match(committed, /src\/out\.txt/);
+  assert.doesNotMatch(committed, /\.pyc|\.coverage|test-results|scratch/);
+  // live hook: the same files are allowed, a roster generatedPaths glob is added, real source outside ownership is not
+  const write = (file) => hook(p, "PreToolUse", { tool_name: "Write", tool_input: { file_path: path.join(p.dir, file) }, agent_id: "a1", agent_type: "worker", cwd: p.dir });
+  assert.equal(write("lib/__pycache__/x.pyc").status, 0);
+  assert.equal(write(".agent-team/scratch/try.py").status, 0);
+  assert.equal(write("lib/real.py").status, 2);
+  setRoster(p, { generatedPaths: ["**/*.snap.tmp"] });
+  assert.equal(write("lib/a.snap.tmp").status, 0, "a project's own generated glob");
+});
+
+test("scratch folder: created with a self-ignoring .gitignore, and the working-economy note points agents at it", () => {
+  const p = makeProject();
+  const r = hook(p, "SubagentStart", { agent_type: "worker", agent_id: "s1" });
+  assert.equal(fs.readFileSync(path.join(p.dir, ".agent-team", "scratch", ".gitignore"), "utf8").trim(), "*");
+  assert.match(r.out, /Throwaway scripts, probes and notes go in \.agent-team\/scratch\//);
+  assert.equal(git(p.dir, "status", "--porcelain").trim(), "", "the folder does not dirty the tree");
+});
+
+test("a failed self-verification keeps the end of its output in the event log", () => {
+  const p = makeProject({ agent: { selfVerification: "echo FIRST-LINE && echo docker: daemon not running && exit 1" } });
+  seal(p);
+  run(p, ["spawn", "worker", "DO:WRITE:src/a.txt=1"]);
+  const sv = events(p).filter((e) => e.type === "self_verification");
+  assert.equal(sv.length, 3);
+  assert.ok(sv.every((e) => e.pass === false && /docker: daemon not running/.test(e.tail)), JSON.stringify(sv[0]));
+  const ok = makeProject();
+  run(ok, ["spawn", "worker", "DO:WRITE:src/a.txt=1"]);
+  assert.ok(events(ok).filter((e) => e.type === "self_verification").every((e) => e.tail === undefined), "a pass logs no output");
+});
+
+test("escalation: with no tier mapping every attempt is logged on its real model, not as a climb to a bigger one", () => {
+  const p = makeProject({ agent: { tier: "default", selfVerification: "false" } });
+  seal(p);
+  run(p, ["spawn", "worker", "DO:WRITE:src/a.txt=1"]);
+  const end = events(p).find((e) => e.type === "dispatch_end");
+  assert.deepEqual(end.tiersTried, ["default", "default", "default"]);
+  assert.ok(events(p).filter((e) => e.type === "attempt").every((e) => e.model === "cli-default"));
+  const q = makeProject({ provider: { tiers: { default: "m-mid", high: "m-big" } }, agent: { tier: "default", selfVerification: "false" } });
+  seal(q);
+  run(q, ["spawn", "worker", "DO:WRITE:src/a.txt=1"]);
+  assert.deepEqual(modelsUsed(q), ["m-mid", "m-big", "m-big"], "a real mapping still escalates");
+  const same = makeProject({ provider: { tiers: { default: "one", high: "one" } }, agent: { tier: "default", selfVerification: "false" } });
+  seal(same);
+  run(same, ["spawn", "worker", "DO:WRITE:src/a.txt=1"]);
+  assert.deepEqual(events(same).find((e) => e.type === "dispatch_end").tiersTried, ["default", "default", "default"], "two tiers on one model is no climb");
+});
+
+test("hook UserPromptSubmit: warns once per 100k step when the orchestrating session's context passes the limit", () => {
+  const p = makeProject();
+  const tx = path.join(p.home, "main.jsonl");
+  const turn = (ctx, extra = {}) => JSON.stringify({ type: "assistant", message: { usage: { input_tokens: 10, cache_read_input_tokens: ctx - 10, cache_creation_input_tokens: 0, output_tokens: 5 } }, ...extra });
+  const say = () => hook(p, "UserPromptSubmit", { session_id: "s-1", transcript_path: tx, prompt: "next" });
+  fs.writeFileSync(tx, turn(120000) + "\n");
+  assert.equal(say().out.trim(), "", "under the limit: silent");
+  fs.appendFileSync(tx, turn(340000) + "\n" + turn(20000, { isSidechain: true }) + "\n");
+  const out = JSON.parse(say().out);
+  assert.match(out.systemMessage, /context is ~340k tokens \(limit 300k\)/);
+  assert.equal(out.hookSpecificOutput.hookEventName, "UserPromptSubmit");
+  assert.match(out.hookSpecificOutput.additionalContext, /STATUS\.md/);
+  assert.equal(say().out.trim(), "", "said once for this step");
+  fs.appendFileSync(tx, turn(420000) + "\n");
+  assert.match(JSON.parse(say().out).systemMessage, /~420k/, "the next 100k step says it again");
+  assert.ok(has(p, "context_warning"));
+  setRoster(p, { orchestratorContextLimit: 0 });
+  fs.appendFileSync(tx, turn(900000) + "\n");
+  assert.equal(say().out.trim(), "", "0 turns it off");
+});
+
+test("hook UserPromptSubmit: a stale seal is told to the person once, before gates start failing on it", () => {
+  const p = makeProject();
+  seal(p);
+  const say = () => hook(p, "UserPromptSubmit", { session_id: "s-2", prompt: "go" });
+  assert.equal(say().out.trim(), "");
+  const rp = path.join(p.dir, ".agent-team", "roster.json");
+  fs.writeFileSync(rp, fs.readFileSync(rp, "utf8").replace('"routing"', '"note": "edited", "routing"'));
+  const msg = JSON.parse(say().out).systemMessage;
+  assert.match(msg, /The seal is stale \(changed: \.agent-team\/roster\.json\)/);
+  assert.match(msg, /orchestrator\.mjs seal/);
+  assert.equal(say().out.trim(), "", "once per distinct change");
+  assert.ok(has(p, "seal_stale"));
+});
+
+test("lint and settings template: the UserPromptSubmit hook is wired, and its absence is reported", () => {
+  const p = makeProject();
+  settingsFromTemplate(p);
+  assert.doesNotMatch(run(p, ["lint"]).out, /no UserPromptSubmit hook/);
+  settingsFromTemplate(p, (s) => {
+    delete s.hooks.UserPromptSubmit;
+    return s;
+  });
+  assert.match(run(p, ["lint"]).out, /\[warn\] no UserPromptSubmit hook runs orchestrator\.mjs/);
+});
+
+test("audit: a risky action guarded by the project's own wired hook is not called 'logs only'", () => {
+  const p = makeProject();
+  fs.mkdirSync(path.join(p.dir, ".claude", "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(p.dir, ".claude", "hooks", "own-shell.mjs"), "process.exit(0)\n");
+  agentsFromTemplate(p);
+  fs.writeFileSync(path.join(p.dir, "CLAUDE.md"), "See [AGENTS.md](AGENTS.md).\n");
+  const am = path.join(p.dir, "AGENTS.md");
+  fs.writeFileSync(am, fs.readFileSync(am, "utf8").replace("shell writes (`shellWritePolicy`) |", "shell writes: `.claude/hooks/own-shell.mjs` and `shellWritePolicy` |"));
+  settingsFromTemplate(p);
+  const status = () => JSON.parse(run(p, ["audit", "--json"]).out).risky.find((x) => /Change another agent's files/.test(x.action)).status;
+  assert.equal(status(), "logs only", "named but not wired: still logs only");
+  settingsFromTemplate(p, (s) => {
+    s.hooks.PreToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: "node", args: ["${CLAUDE_PROJECT_DIR}/.claude/hooks/own-shell.mjs"] }] });
+    return s;
+  });
+  assert.equal(status(), "hook");
+});
+
+test("providers template: codex and gemini both ship a verified read-only adviceArgs, and gemini reads its prompt from stdin", () => {
+  const p = JSON.parse(fs.readFileSync(path.join(REPO, "assets", "providers.json.template"), "utf8"));
+  assert.deepEqual(p.gemini.adviceArgs.slice(0, 3), ["--skip-trust", "--approval-mode", "plan"]);
+  assert.deepEqual(p.gemini.args.slice(-2), ["-p", '""'], "an empty, shell-quoted -p: headless on stdin");
+  assert.ok(p.codex.adviceArgs.includes("read-only"));
+});
+
+test("AGENTS template: the orchestrating session does not watch running specialists and dispatches in small waves", () => {
+  const t = fs.readFileSync(path.join(REPO, "assets", "agents-md.template.md"), "utf8");
+  assert.match(t, /\*\*Do not watch a running specialist\.\*\*/);
+  assert.match(t, /two to four specialists per wave/);
+});

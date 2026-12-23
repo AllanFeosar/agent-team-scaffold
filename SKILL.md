@@ -182,7 +182,8 @@ and has no interest in unattended or cross-provider dispatch.
   no-edit way to call that CLI) and `modelFlag`; `orchestrator.mjs ask
   <provider>` uses them for council members and refuses a provider without
   `adviceArgs`. Add `adviceArgs` only after verifying the flag against that
-  CLI's `--help` — the template ships none for Gemini on purpose.
+  CLI's `--help`. The Codex and Gemini entries ship with read-only `adviceArgs`
+  verified live (Gemini's `--approval-mode plan`); re-check them on the installed version.
 - Copy [assets/orchestrator.mjs.template](assets/orchestrator.mjs.template)
   as-is to `.agent-team/orchestrator.mjs` — stack-agnostic and driven
   entirely by the JSON files above; nothing in the script itself to fill in
@@ -191,7 +192,8 @@ and has no interest in unattended or cross-provider dispatch.
   them at runtime, and any untracked file makes `run-phase` see a dirty tree
   and skip every firing: `.agent-team/worktrees/`, `.agent-team/events.jsonl`,
   `.agent-team/STOP`, `.agent-team/integrity.json`,
-  `.agent-team/stamps.json`, `.agent-team/evals/results-*.json`, and (if the council is installed)
+  `.agent-team/stamps.json`, `.agent-team/evals/results-*.json`, `.agent-team/scratch/` (agents' throwaway
+  files; it also ignores itself), and (if the council is installed)
   `.agent-team/council/*/` — the per-session folders; keep
   `.agent-team/council/DECISIONS.md` tracked, it is the decision log.
 - Optional, as the project needs them: `.agent-team/allowlist.json` from

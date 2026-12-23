@@ -3,6 +3,50 @@
 Generated projects record the version they were scaffolded from in `.agent-team/scaffold-version`, so a
 retrofit (SKILL.md step 8) knows which template generation it is diffing against.
 
+## 1.12.0 — 2026-12-23
+
+Measured over 16 days in two projects on 1.11.0 (about 200 subagent runs, 125 commits) and one headless run on a
+second provider. 1.10.0's report fix held: false "no report" send-backs fell from 71% and 14% of runs to 7% and 0%.
+What remained was noise in the ownership guard, a headless failure nobody could diagnose afterwards, and an
+orchestrating session that was still 44-46% of the whole cost because its warning only appeared in a report.
+
+### Added
+- **The orchestrating session is told when it is too big, in the session.** A `UserPromptSubmit` hook reads the
+  session's current context from the end of its transcript and, once it passes `orchestratorContextLimit` (default
+  300k), shows the person a line and asks Claude to bring STATUS.md up to date so a fresh session can take over. Once
+  per 100k step; `0` turns it off. Measured: sessions peaked near 1M tokens, re-read on every turn. `lint` warns when
+  the hook is not wired; the settings template wires it.
+- **A stale seal is said where the person sees it.** The same hook checks the seal and, once per distinct set of
+  changed files, says which protected files changed and that `seal` must be run. Until then every subagent's gate
+  failed on "protected files changed" and, after three, its circuit breaker stopped checking: 4-5 of every ~100 runs
+  went through unchecked, because the gate's "run seal" message reached the subagent, not the person.
+- **A scratch folder, `.agent-team/scratch/`.** Every agent may write there, it ignores itself, and nothing in it is
+  committed. The working-economy note sends throwaway scripts and probes there. Measured: most remaining ownership
+  refusals were an agent's one-off helper (`tmp_check.mjs`, `probe.tmp.py`) in another agent's folder.
+- **AGENTS.md template: do not watch a running specialist; dispatch two to four per wave.** Pulling a running agent's
+  transcript copies tens of thousands of tokens into the orchestrating session for good; five or more agents at once
+  usually means related tasks should be one brief.
+
+### Changed
+- **Tool output is never an ownership violation and never committed.** `__pycache__`, `*.pyc`, `.coverage`,
+  `.pytest_cache`, `node_modules`, `.next`, `test-results`, `playwright-report` and similar are allowed for every agent
+  in the live hook, the shell-write check and the headless check, and excluded from the orchestrator's commits; roster
+  `generatedPaths` adds a project's own. Measured: a headless worker's first attempt was rejected for two `.pyc` files
+  its own test run created.
+- **A failed self-verification keeps the end of its output** (`tail`, last 1500 characters) in its event. A blocked
+  headless dispatch used to log only `pass: false`, so once its worktree was gone a real test failure could not be
+  told from a missing tool or a stopped container.
+- **Escalation says what it did.** A step up the tier ladder that lands on the same model (no `tiers` in providers.json,
+  or two tiers on one model) keeps the starting tier, and each `attempt` event records the model it ran
+  (`cli-default` when none was passed). Measured: three attempts logged default, high, high all ran one model.
+- **`audit` credits a project's own guard.** A risky-action row that names a script under `.claude/hooks/` that exists
+  and is wired in settings counts as enforced, even when the orchestrator policy it also names is on warn. It was a
+  high-severity false alarm.
+- **providers.json template: Gemini verified.** `--skip-trust --approval-mode yolo -p ""` for work and
+  `--approval-mode plan` (the CLI's read-only mode) as `adviceArgs`, so Gemini can be a council member or a verifier
+  without guessing a safety flag. Notes the empty `-p` (the CLI appends it to stdin), exit 55 in an untrusted folder,
+  and API-key auth. The Codex entry's notes are re-verified on a current CLI.
+
 ## 1.11.0 — 2026-12-07
 
 Measured against a three-layer way of working with coding agents: a **spec** that carries the user's real goal, a
